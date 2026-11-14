@@ -217,6 +217,21 @@ steps.push(
   ['38-clear-logins', "closeModal(); clearLoginsModal(state.servers[0]); 0;"],
   ['39-deploy-site-config', "closeModal(); api.call('deploy:list','srv-1').then((l) => deployModal(state.servers[0], l[0].folder)); 0;"],
 );
+// nginx tile, SSH keys, DNS helper, Update card (1.7)
+fs.writeFileSync(path.join(dir, 'nginx.json'), JSON.stringify({ installed: '1', version: '1.24.0', active: 'active', since: 'Fri 2026-11-13 06:08:27 UTC', autorestart: 'on-failure', test: 'ok' }));
+fs.writeFileSync(path.join(dir, 'ssh.json'), JSON.stringify({ keysonly: '0', password: 'yes', rootlogin: 'yes', keys: '0', authType: 'password', keyPath: null, user: 'root', host: '203.0.113.10', port: 22 }));
+fs.writeFileSync(path.join(dir, 'dns.json'), JSON.stringify({ serverIps: ['203.0.113.10'], records: [
+  { name: 'milan-trade.com', host: '@', zone: 'milan-trade.com', why: 'graborders: the website', required: true, ok: true, ips: ['203.0.113.10'], status: 'ok' },
+  { name: 'www.milan-trade.com', host: 'www', zone: 'milan-trade.com', why: 'graborders: www. address', required: false, ok: true, ips: ['203.0.113.10'], status: 'ok' },
+  { name: 'ws.milan-trade.com', host: 'ws', zone: 'milan-trade.com', why: 'graborders: live prices', required: true, ok: false, ips: [], status: 'missing' },
+  { name: 'pc.milan-trade.com', host: 'pc', zone: 'milan-trade.com', why: 'PC: the website', required: true, ok: false, ips: ['198.51.100.4'], status: 'wrong' }] }));
+steps.push(
+  ['40-nginx-tile', "closeModal(); go({name:'server', id:'srv-1', tab:'deploy'});"],
+  ['41-nginx-modal', 'nginxModal(state.servers[0]); 0;'],
+  ['42-dns', "closeModal(); api.call('deploy:list','srv-1').then((l) => dnsModal(state.servers[0], l[0])); 0;"],
+  ['43-ssh-card', "closeModal(); go({name:'server', id:'srv-1', tab:'security'});"],
+  ['44-update-card', "go({name:'settings'});"],
+);
 fs.writeFileSync(path.join(dir, 'steps.json'), JSON.stringify(steps));
 
 // The customer app, with one website and two backups waiting.

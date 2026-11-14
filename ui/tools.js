@@ -212,6 +212,70 @@ async function watchdogModal(s) {
       h('button', { class: 'btn primary', onclick: () => save(true) }, st.on ? 'Save' : 'Turn on')));
 }
 
+// ---------- SSH: log in with a key only ----------
+function sshCard(s) {
+  const body = h('div', { class: 'muted small' }, 'Checking how this server accepts logins…');
+  const card = h('div', { class: 'card' }, h('h2', { style: 'margin:0 0 6px' }, 'SSH login'), body);
+  const show = (st) => {
+    const keysOnly = st.keysonly === '1' || st.password === 'no';
+    const keyCmd = st.keyPath ? `ssh -i "${st.keyPath}"${st.port !== 22 ? ` -p ${st.port}` : ''} ${st.user}@${st.host}` : null;
+    fill(body,
+      h('div', { class: 'row', style: 'gap:8px;margin-bottom:8px' },
+        h('span', { class: `pill ${keysOnly ? 'ok' : 'bad'}`, style: 'margin-left:0' }, keysOnly ? 'Keys only' : 'Passwords allowed'),
+        h('span', { class: 'muted small' }, `ServerSnap logs in with ${st.authType === 'key' ? 'a key' : 'the password'}.`)),
+      keysOnly
+        ? h('div', {}, h('p', { class: 'muted small', style: 'margin:0 0 8px' }, 'Password guessing cannot get in. Your key file is the way in: keep a copy of it somewhere safe (a USB stick, a password manager).'),
+            keyCmd ? h('div', { class: 'note' }, 'From your own terminal: ', h('span', { class: 'mono' }, keyCmd)) : null,
+            h('div', { class: 'modal-foot', style: 'justify-content:flex-start' }, h('button', { class: 'btn', onclick: () => back() }, 'Turn password login back on')))
+        : h('div', {}, h('p', { class: 'muted small', style: 'margin:0 0 8px' }, 'Bots try passwords on every server all day. With keys only, a stolen or guessed password is useless. ServerSnap makes the key, tests it, and only then turns passwords off. If the key test fails, it turns passwords back on by itself, so you cannot be locked out.'),
+            h('div', { class: 'modal-foot', style: 'justify-content:flex-start' }, h('button', { class: 'btn primary', onclick: () => keysOnlyNow() }, 'Use a key and turn off password login'))));
+  };
+  const load = async () => {
+    const st = await api.call('ssh:status', s.id).catch(() => null);
+    if (st) show(st); else fill(body, 'Could not read the SSH settings (server not reachable).');
+  };
+  const keysOnlyNow = async () => {
+    if (!(await confirmBox('Turn off password login?', `ServerSnap creates a key for ${s.name}, tests it, and then turns off password login. After that, "ssh ${s.username || 'root'}@${s.host}" with the password stops working: use the key file ServerSnap shows (or your hosting panel's web console). Your websites are not affected.`, 'Turn off passwords'))) return;
+    fill(body, h('div', {}, h('div', { class: 'muted' }, 'Making the key, testing it, then turning off passwords…'), h('div', { class: 'bar indeterminate' }, h('i'))));
+    const r = await safe(() => api.call('ssh:keysOnly', s.id));
+    if (r) toast('Password login is off: keys only');
+    await load();
+  };
+  const back = async () => {
+    if (!(await confirmBox('Turn password login back on?', 'The server accepts passwords again. ServerSnap keeps using its key.', 'Turn it back on'))) return;
+    const st = await safe(() => api.call('ssh:passwordsBack', s.id), 'Password login is on again');
+    if (st) show(st);
+  };
+  load();
+  return card;
+}
+
+// ---------- DNS helper ----------
+async function dnsModal(s, d) {
+  loading('Check DNS', 'Asking public DNS about every address of this project…');
+  const r = await safe(() => api.call('deploy:dns', s.id, d.folder));
+  if (!r) return closeModal();
+  wide();
+  const ip = r.serverIps[0] || s.host;
+  const bad = r.records.filter((x) => x.status === 'missing' || x.status === 'wrong');
+  const label = { ok: ['ok', 'points here'], missing: ['bad', 'missing'], wrong: ['bad', 'wrong IP'], skipped: ['', 'not checked (proxy)'] };
+  fill($('#modalCard'),
+    h('h1', {}, 'Check DNS'),
+    h('p', { class: 'muted', style: 'margin-top:0' }, `Every address of ${d.config.project} must point to this server (${ip}). Add or fix the red ones at your domain company (Namecheap, GoDaddy, Cloudflare…). Changes usually work within a few minutes.`),
+    h('div', { class: 'table-wrap' }, h('table', {},
+      h('tr', {}, h('th', {}, 'Address'), h('th', {}, 'Status'), h('th', {}, 'Now points to'), h('th', {}, 'Record to set'), h('th', {}, 'Used for')),
+      r.records.map((x) => h('tr', {},
+        h('td', { class: 'mono' }, x.name),
+        h('td', {}, h('span', { class: `pill ${label[x.status][0]}`, style: 'margin-left:0' }, label[x.status][1]), !x.required && x.status !== 'ok' ? h('span', { class: 'muted small' }, ' optional') : null),
+        h('td', { class: 'mono muted' }, x.ips.length ? x.ips.join(', ') : '—'),
+        h('td', { class: 'mono' }, x.status === 'ok' || x.status === 'skipped' ? '—' : `A   ${x.host}   →   ${ip}`, x.status !== 'ok' && x.status !== 'skipped' ? h('div', { class: 'muted small' }, `in the DNS of ${x.zone}`) : null),
+        h('td', { class: 'muted small' }, x.why))))),
+    bad.length
+      ? h('div', { class: 'note' }, `At your domain company, open the DNS of the domain and add an "A record" for each red line: Host = the value in the middle (${bad.map((x) => x.host).join(', ')}), Value = ${ip}. If a record already exists with another IP, change it. On Namecheap, also switch OFF their "HTTPS / SSL" proxy for these addresses.`)
+      : h('div', { class: 'note' }, '✅ Every address points to this server.'),
+    h('div', { class: 'modal-foot' }, h('button', { class: 'btn', onclick: () => dnsModal(s, d) }, 'Check again'), h('button', { class: 'btn primary', onclick: closeModal }, 'Close')));
+}
+
 // ---------- .env on the server ----------
 async function envModal(s, d) {
   const name = d.config.project;

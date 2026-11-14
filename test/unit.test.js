@@ -151,3 +151,82 @@ test('schedule maths', () => {
   assert.ok(nextRun(server) < at('2026-10-29T12:00:00'));
   assert.equal(nextRun({ schedule: { enabled: false } }), null);
 });
+
+// ---------- in-app updater ----------
+test('updater: version order', () => {
+  const up = require('../src/updater');
+  assert.equal(up.cmpVersion('1.6.10', '1.6.9'), 1);
+  assert.equal(up.cmpVersion('1.6.9', '1.6.10'), -1);
+  assert.equal(up.cmpVersion('1.7', '1.7.0'), 0);
+  assert.equal(up.cmpVersion('2.0.0', '1.99.99'), 1);
+});
+
+test('updater: checks the update file, swaps the app after it closed, refuses wrong files', { skip: process.platform !== 'win32', timeout: 120000 }, async () => {
+  const up = require('../src/updater');
+  const local = require('../src/deploy-local');
+  const { spawn, execFileSync } = require('child_process');
+  const fsx = require('fs');
+  const pathx = require('path');
+  const base = fsx.mkdtempSync(pathx.join(require('os').tmpdir(), 'snapupd-'));
+  const put = (f, s) => { fsx.mkdirSync(pathx.dirname(f), { recursive: true }); fsx.writeFileSync(f, s); };
+  const mkApp = (dir, version, { client = false, name = 'serversnap', skip = [] } = {}) => {
+    for (const f of up.NEEDED) if (!skip.includes(f)) put(pathx.join(dir, f), f === 'package.json' ? JSON.stringify({ name, version }) : '// code');
+    if (client) put(pathx.join(dir, 'client.flag'), 'client');
+  };
+  const inst = pathx.join(base, 'ServerSnap');
+  const appDir = pathx.join(inst, 'app');
+  mkApp(appDir, '1.6.9');
+  put(pathx.join(inst, 'electron', 'electron.exe'), 'not really');
+  const unpack = (zip, dir) => local.run(local.tarBin(), ['-xf', zip, '-C', dir]);
+  let n = 0;
+  const zipOf = (version, opts) => {
+    const src = pathx.join(base, `src${++n}`);
+    mkApp(src, version, opts);
+    const z = pathx.join(base, `update-${n}.zip`);
+    execFileSync(local.tarBin(), ['-a', '-c', '-f', z, '-C', src, '.']);
+    return z;
+  };
+  const ver = (dir) => JSON.parse(fsx.readFileSync(pathx.join(dir, 'package.json'), 'utf8')).version;
+
+  // wrong files are refused, and nothing is left behind
+  const refuse = async (zip, re) => {
+    await assert.rejects(up.prepare(zip, { appDir, unpack }), re);
+    assert.ok(!fsx.existsSync(pathx.join(inst, 'app.update')), 'no half update left');
+    assert.equal(ver(appDir), '1.6.9');
+  };
+  await refuse(zipOf('1.6.5'), /older \(1\.6\.5\) than the installed version \(1\.6\.9\)/);
+  await refuse(zipOf('1.6.9'), /1\.6\.9 is already installed/);
+  await refuse(zipOf('1.7.0', { client: true }), /update for ServerSnap Client/);
+  await refuse(zipOf('1.7.0', { name: 'something-else' }), /not a ServerSnap update/);
+  await refuse(zipOf('1.7.0', { skip: ['src/ssh.js'] }), /incomplete \(missing src\/ssh\.js\)/);
+  await assert.rejects(up.prepare(pathx.join(base, 'nope.zip'), { appDir, unpack }), /Choose a ServerSnap update file/);
+  await assert.rejects(up.prepare(zipOf('1.7.0'), { appDir: pathx.join(base, 'src1'), unpack }), /installed ServerSnap only/);
+
+  // a newer one: unpacked next to the app, checked
+  assert.deepEqual(await up.prepare(zipOf('1.6.10'), { appDir, unpack }), { version: '1.6.10', from: '1.6.9' });
+  assert.equal(ver(pathx.join(inst, 'app.update')), '1.6.10');
+
+  // the swap waits for the app (here a process that lives ~2 s), then puts the new one in place
+  const app = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)']);
+  const cmd = pathx.join(base, 'swap.cmd');
+  fsx.writeFileSync(cmd, up.swapScript({ installDir: inst, pid: app.pid, start: false }));
+  const t0 = Date.now();
+  // a PATH where Git's "find" comes first, like on a developer PC
+  execFileSync(pathx.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/c', cmd], { env: { ...process.env, PATH: `${pathx.join('C:', 'Program Files', 'Git', 'usr', 'bin')};${process.env.PATH}` } });
+  assert.ok(Date.now() - t0 >= 1000, 'waited for the app to close');
+  assert.equal(ver(appDir), '1.6.10');
+  assert.equal(ver(pathx.join(inst, 'app-previous')), '1.6.9', 'the old version is kept');
+  assert.ok(!fsx.existsSync(pathx.join(inst, 'app.update')));
+
+  // nothing prepared: the swap changes nothing
+  execFileSync(pathx.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/c', cmd]);
+  assert.equal(ver(appDir), '1.6.10');
+
+  // Windows "Installed apps" version follows
+  put(pathx.join(inst, 'serversnap-install.json'), JSON.stringify({ app: 'ServerSnap', version: '1.6.9', uninstallKey: '{X}_is1' }));
+  const reg = [];
+  assert.equal(up.syncInstalledVersion(appDir, '1.6.10', (k, v) => reg.push([k, v])), true);
+  assert.deepEqual(reg, [[['HKCU', 'Software', 'Microsoft', 'Windows', 'CurrentVersion', 'Uninstall', '{X}_is1'].join(String.fromCharCode(92)), '1.6.10']]);
+  assert.equal(JSON.parse(fsx.readFileSync(pathx.join(inst, 'serversnap-install.json'), 'utf8')).version, '1.6.10');
+  assert.equal(up.syncInstalledVersion(appDir, '1.6.10', () => reg.push('again')), false, 'only once');
+});

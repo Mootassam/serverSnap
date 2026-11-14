@@ -7,6 +7,8 @@ const { Store } = require('./src/store');
 const { Remote } = require('./src/ssh');
 const docker = require('./src/docker');
 const clients = require('./src/clients');
+const sshHarden = require('./src/ssh-harden');
+const updater = require('./src/updater');
 const sftpUtil = require('./src/sftp');
 const { scan } = require('./src/scanner');
 const { runBackup, listBackups, applyRetention, fmt } = require('./src/backup');
@@ -15,7 +17,7 @@ const selection = require('./src/selection');
 const scheduler = require('./src/scheduler');
 const notify = require('./src/notify');
 const deploy = require('./src/deploy');
-const { runDeploy, runRollback, runScript, stampNow } = require('./src/deploy-job');
+const { runDeploy, runRollback, runDockerRollback, runScript, stampNow } = require('./src/deploy-job');
 const security = require('./src/security');
 const doctor = require('./src/doctor');
 const template = require('./src/template');
@@ -486,7 +488,7 @@ function deployCard(serverId, link) {
   if (!fs.existsSync(link.folder)) return { folder: link.folder, missing: true };
   try {
     const d = deploy.detect(link.folder);
-    return { folder: link.folder, saved: d.saved, config: d.config, exposed: d.exposed, tradingMismatch: d.tradingMismatch, last: link.last || null };
+    return { folder: link.folder, saved: d.saved, config: d.config, exposed: d.exposed, tradingMismatch: d.tradingMismatch, serverBuilds: d.serverBuilds, last: link.last || null };
   } catch (err) {
     return { folder: link.folder, error: err.message };
   }
@@ -551,6 +553,74 @@ function rollbackJob(serverId, folder, siteId) {
     }
   })();
   return publicJob(job);
+}
+
+function dockerRollbackJob(serverId, folder) {
+  const server = store.get(serverId);
+  if (serverBusy(serverId)) throw new Error('Something is already running on this server.');
+  const cfg = deploy.load(folder);
+  const job = newJob('rollback', serverId, `Roll back the containers of ${cfg.project} on ${server.name}`);
+  const ev = (e) => jobEvent(job, e);
+  (async () => {
+    try {
+      await runDockerRollback({ folder, connect: () => connectServer(serverId), signal: job.controller.signal, onEvent: ev });
+      finishJob(job, 'done', { status: 'ok' });
+    } catch (err) {
+      log(err);
+      ev({ type: 'log', level: 'error', msg: err.message, at: Date.now() });
+      finishJob(job, err.code === 'ABORTED' ? 'stopped' : 'failed', { status: 'failed', error: err.message });
+    }
+  })();
+  return publicJob(job);
+}
+
+// ---------- SSH: log in with a key only (admin only) ----------
+async function sshStatus(serverId) {
+  const fx = smokeFixture('ssh');
+  if (fx) return fx;
+  const s = store.get(serverId);
+  const st = await withLive(serverId, async (r) => deploy.parseKv(await r.run(sshHarden.statusScript(), { timeoutMs: 30000 })));
+  return { ...st, authType: s.authType, keyPath: s.authType === 'key' ? s.keyPath : null, user: s.username, host: s.host, port: Number(s.port) || 22 };
+}
+
+async function sshKeysOnly(serverId) {
+  if (serverBusy(serverId)) throw new Error('Something is running on this server. Wait for it to finish.');
+  const s = store.withSecrets(serverId);
+  const steps = [];
+  dropLive(serverId);
+  // a key test must use the key only: with the password also set, the password could log in instead
+  const connectWith = async (privateKey) => {
+    const r = new Remote(privateKey ? { ...s, privateKey, password: '', passphrase: '' } : s);
+    await r.connect();
+    await r.detectPrivilege();
+    return r;
+  };
+  const saveKey = (privateKey) => {
+    const dir = path.join(app.getPath('userData'), 'keys');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${String(s.name || s.host).replace(/[^A-Za-z0-9._-]+/g, '_')}-${serverId.slice(0, 8)}.key`);
+    fs.writeFileSync(file, privateKey, { mode: 0o600 });
+    return file;
+  };
+  try {
+    const r = await sshHarden.switchToKeys({
+      server: s, connectWith, saveKey, say: (m) => steps.push(m),
+      makeKeyPair: () => clients.makeKeyPair(`serversnap-${s.username}`),
+      saveServer: (patch) => store.upsert({ id: serverId, ...patch }),
+    });
+    log(`ssh: ${s.name} now accepts keys only (${r.keyPath})`);
+    return { ok: true, keyPath: r.keyPath, newKey: r.newKey, steps };
+  } finally {
+    dropLive(serverId);
+  }
+}
+
+async function sshPasswordsBack(serverId) {
+  const out = await withLive(serverId, (r) => r.exec('bash -s', { root: true, stdin: sshHarden.passwordsBackScript(), timeoutMs: 60000 }));
+  const why = sshHarden.marker(out.stdout);
+  if (why) throw new Error(why);
+  log(`ssh: password login turned back on for ${store.get(serverId).name}`);
+  return sshStatus(serverId);
 }
 
 // ---------- security: databases open to the internet (admin only) ----------
@@ -1127,6 +1197,7 @@ function registerIpc() {
   });
   handle('restore:start', (args) => restoreJob(args));
   handle('settings:get', () => ({ ...store.settings(), defaultBackupRoot: defaultBackupRoot(), version: app.getVersion(), logFile }));
+  updater.registerIpc(handle, { app, dialog, getWin: () => win, appDir: __dirname, isBusy: () => [...jobs.values()].some((j) => j.state === 'running') });
   handle('settings:set', (input) => {
     const out = store.setSettings(input);
     // electron.exe needs the app folder as its first argument (installed and dev alike)
@@ -1250,13 +1321,18 @@ function registerIpc() {
     return { ...(await deployData.inspectSource(source)), services: deployData.dbServices(compose), dbName: deployData.projectDbName(folder) };
   });
   handle('deploy:rollback', (id, folder, siteId) => rollbackJob(id, folder, siteId));
+  handle('deploy:rollbackDocker', (id, folder) => dockerRollbackJob(id, folder));
   handle('deploy:sites', (id) => withLive(id, async (r) => deploy.parseSites(await r.run(deploy.sitesListScript(), { root: true, timeoutMs: 60000 }))));
-  handle('nginx:status', (id) => withLive(id, async (r) => deploy.parseKv(await r.run(deploy.nginxStatusScript(), { root: true, timeoutMs: 30000 }))));
+  handle('nginx:status', (id) => smokeFixture('nginx') || withLive(id, async (r) => deploy.parseKv(await r.run(deploy.nginxStatusScript(), { root: true, timeoutMs: 30000 }))));
   handle('nginx:restart', (id) => withLive(id, async (r) => deploy.parseKv(await r.run(deploy.nginxRestartScript(), { root: true, timeoutMs: 60000 }))));
   handle('deploy:openFolder', (folder) => shell.openPath(folder));
+  handle('deploy:dns', (id, folder) => smokeFixture('dns') || require('./src/dns-helper').dnsReport(deploy.load(folder), store.get(id).host));
   handle('deploy:openUrl', (url) => { if (/^https?:\/\/[a-z0-9.-]+\/?$/i.test(url)) shell.openExternal(url); return true; });
   // Security, Site Doctor, new client from a template (admin only)
   handle('security:scan', (id) => securityScan(id));
+  handle('ssh:status', (id) => sshStatus(id));
+  handle('ssh:keysOnly', (id) => sshKeysOnly(id));
+  handle('ssh:passwordsBack', (id) => sshPasswordsBack(id));
   handle('security:lock', (id, project, services, alsoLocal) => lockJob(id, project, services, !!alsoLocal));
   handle('shield:status', (id, opts) => shieldStatus(id, opts || {}));
   handle('shield:block', (id, ip, undo) => shieldBlock(id, ip, !!undo));

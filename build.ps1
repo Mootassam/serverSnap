@@ -53,6 +53,17 @@ if ($LASTEXITCODE -ne 0) { throw 'ISCC failed (admin)' }
 & $iscc /Q "/DMyAppVersion=$ver" /DCLIENT (Join-Path $root 'installer.iss')
 if ($LASTEXITCODE -ne 0) { throw 'ISCC failed (client)' }
 
-Get-ChildItem (Join-Path $root 'installer_output') -Filter "*-$ver.exe" | ForEach-Object {
-  '{0}  {1:N0} MB  sha256 {2}' -f $_.Name, ($_.Length / 1MB), (Get-FileHash $_.FullName).Hash
+# 4. Update files for Settings > "Update ServerSnap" (no installer: Windows does not block them).
+#    Windows tar writes / in the paths, the same tar unpacks them in the app.
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+$out = Join-Path $root 'installer_output'
+foreach ($u in @(@('app', "ServerSnap-update-$ver.zip"), @('client-app', "ServerSnap-Client-update-$ver.zip"))) {
+  $zip = Join-Path $out $u[1]
+  if (Test-Path $zip) { Remove-Item $zip -Force }
+  & $tar -a -c -f $zip -C (Join-Path $build $u[0]) .
+  if ($LASTEXITCODE -ne 0) { throw "Could not make $($u[1])" }
+}
+
+Get-ChildItem $out | Where-Object { $_.Name -like "*-$ver.exe" -or $_.Name -like "*-$ver.zip" } | ForEach-Object {
+  '{0}  {1:N1} MB  sha256 {2}' -f $_.Name, ($_.Length / 1MB), (Get-FileHash $_.FullName).Hash
 }

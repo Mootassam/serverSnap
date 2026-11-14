@@ -253,6 +253,9 @@ exit \${FAKE_CERTBOT_RC:-0}
 `,
   curl: `#!/bin/sh
 echo "curl $*" >> "$SNAP_ROOT/calls.log"
+# FAKE_CODES="tvscan=404 /api/=502": the first part found in the address decides the answer
+for a in "$@"; do u="$a"; done
+for pair in $FAKE_CODES; do case "$u" in *"\${pair%%=*}"*) printf %s "\${pair#*=}"; exit 0;; esac; done
 printf %s "\${FAKE_CODE:-200}"
 `,
   docker: `#!/bin/sh
@@ -490,6 +493,10 @@ test('full deploy over SSH: upload, docker, two websites, redeploy and rollback'
     const items = Object.fromEntries(events.filter((e) => e.type === 'item').map((e) => [e.item.id, e.item]));
     assert.equal(items['up:docker'].status, 'ok');
     assert.equal(items['site:graborders:check'].status, 'ok');
+    // Auto-repair was never set up: the deploy switched it on, with the websites it put live
+    assert.equal(items.autorepair && items.autorepair.status, 'ok');
+    assert.ok(exists(root, 'etc/cron.d/serversnap-watchdog'));
+    assert.match(read(root, 'usr/local/sbin/serversnap-watchdog'), /https:\/\/milan\.com\//);
 
     // a new build goes live, and Roll back brings the old one back
     fs.writeFileSync(path.join(proj, 'graborders', 'dist', 'index.html'), '<html>v2</html>');
@@ -602,4 +609,353 @@ test('nginx tile: status shows config errors, and restart refuses while a file i
   assert.match(r.why, /unexpected end of file/);
   const after = read(root, 'calls.log').slice(before.length);
   assert.doesNotMatch(after, /nginx -s stop|systemctl restart/, 'nothing was stopped');
+});
+
+test('server builds: website Dockerfiles running npm build are switched to the short nginx one; backends are not', () => {
+  const fix = require('../src/dockerfile-fix');
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'snapdocker-'));
+  const w = (f, s) => { fs.mkdirSync(path.dirname(path.join(proj, f)), { recursive: true }); fs.writeFileSync(path.join(proj, f), s); };
+  const pkg = (deps, build = 'react-scripts build') => JSON.stringify({ scripts: { build }, dependencies: deps });
+  // Create React App, built in Docker (multi-stage), build hidden by .dockerignore
+  w('admin/package.json', pkg({ react: '18', 'react-dom': '18', 'react-scripts': '5' }));
+  w('admin/Dockerfile', 'FROM node:18 AS build\nWORKDIR /app\nCOPY . .\nRUN npm install\nRUN npm run build\nFROM nginx:alpine\nCOPY --from=build /app/build /usr/share/nginx/html\n');
+  w('admin/.dockerignore', 'node_modules\nbuild\n');
+  // Vite, served by "serve" on port 3000
+  w('shop/package.json', pkg({ react: '18', vite: '5' }, 'vite build'));
+  w('shop/Dockerfile', 'FROM node:18\nWORKDIR /app\nCOPY . .\nRUN npm install && npm run build\nCMD ["npx", "serve", "-s", "dist", "-l", "3000"]\n');
+  // backend (express, builds TypeScript) and Next.js: must stay as they are
+  w('server/package.json', pkg({ express: '4' }, 'tsc'));
+  w('server/Dockerfile', 'FROM node:18\nCOPY . /app/\nRUN npm install\nRUN npm run build\nCMD ["npm", "start"]\n');
+  w('next/package.json', pkg({ next: '14', react: '18' }, 'next build'));
+  w('next/Dockerfile', 'FROM node:18\nCOPY . .\nRUN npm install\nRUN npm run build\nCMD ["npm", "start"]\n');
+  // already the short nginx Dockerfile
+  w('pc/package.json', pkg({ vite: '5' }, 'vite build'));
+  w('pc/Dockerfile', fix.prebuiltDockerfile('dist'));
+  w('pc/nginx.conf', 'server { listen 80; }\n');
+  const svc = (name, dir, container) => ({ name, build: `./${dir}`, ports: [{ host: 9000, container }] });
+  const compose = { services: [svc('admin', 'admin', 80), svc('shop', 'shop', 3000), svc('backend', 'server', 8082), svc('next', 'next', 3000), svc('pc', 'pc', 80)] };
+
+  const found = fix.serverBuilds(proj, compose);
+  assert.deepEqual(found.map((x) => [x.folder, x.output, x.port, x.canFix]), [['admin', 'build', 80, true], ['shop', 'dist', 3000, true]]);
+
+  const r = fix.fixServerBuilds(proj, compose);
+  assert.equal(r.fixed.length, 2);
+  const rd = (f) => fs.readFileSync(path.join(proj, f), 'utf8');
+  assert.match(rd('admin/Dockerfile'), /^FROM nginx:alpine$/m);
+  assert.match(rd('admin/Dockerfile'), /^COPY \.\/build \/usr\/share\/nginx\/html$/m);
+  assert.doesNotMatch(rd('admin/Dockerfile'), /^RUN /m, 'nothing runs on the server');
+  assert.match(rd('admin/Dockerfile.before-serversnap'), /RUN npm run build/, 'old Dockerfile kept');
+  assert.match(rd('admin/nginx.conf'), /listen 80;/);
+  assert.equal(rd('admin/.dockerignore').trim(), 'node_modules', '"build" no longer hidden from Docker');
+  assert.match(rd('shop/Dockerfile'), /^COPY \.\/dist /m);
+  assert.match(rd('shop/nginx.conf'), /listen 3000;/, 'nginx listens where compose sends visitors');
+  assert.match(rd('server/Dockerfile'), /RUN npm install/, 'backend untouched');
+  assert.match(rd('next/Dockerfile'), /RUN npm run build/, 'Next.js untouched');
+  // now built on the PC by the normal deploy, and nothing is left to switch
+  assert.deepEqual(deploy.prebuiltServices(proj, compose).map((p) => p.folder).sort(), ['admin', 'pc', 'shop']);
+  assert.deepEqual(fix.serverBuilds(proj, compose), []);
+});
+
+test('server builds: not switched when build values are missing or the port does not match', () => {
+  const fix = require('../src/dockerfile-fix');
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'snapdocker-'));
+  const w = (f, s) => { fs.mkdirSync(path.dirname(path.join(proj, f)), { recursive: true }); fs.writeFileSync(path.join(proj, f), s); };
+  const docker = 'FROM node:18 AS build\nARG REACT_APP_API_URL\nENV REACT_APP_API_URL=$REACT_APP_API_URL\nRUN npm ci && npm run build\nFROM nginx\nCOPY --from=build /app/build /usr/share/nginx/html\n';
+  w('admin/package.json', JSON.stringify({ scripts: { build: 'react-scripts build' }, dependencies: { 'react-scripts': '5' } }));
+  w('admin/Dockerfile', docker);
+  const compose = { services: [{ name: 'admin', build: './admin', ports: [{ host: 3011, container: 80 }] }] };
+
+  let [x] = fix.serverBuilds(proj, compose);
+  assert.equal(x.canFix, false);
+  assert.match(x.reasons[0], /REACT_APP_API_URL/);
+  fix.fixServerBuilds(proj, compose);
+  assert.equal(fs.readFileSync(path.join(proj, 'admin/Dockerfile'), 'utf8'), docker, 'left alone');
+
+  // the value exists on this PC, but points to localhost: switched, with a warning
+  w('admin/.env', 'REACT_APP_API_URL=http://localhost:8082/api\n');
+  [x] = fix.serverBuilds(proj, compose);
+  assert.equal(x.canFix, true);
+  assert.match(x.warnings[0], /REACT_APP_API_URL .*localhost/);
+
+  // an existing nginx.conf listening on another port than compose uses
+  w('admin/nginx.conf', 'server {\n  listen 3000;\n}\n');
+  [x] = fix.serverBuilds(proj, compose);
+  assert.equal(x.canFix, false);
+  assert.match(x.reasons[0], /listens on 3000, but docker-compose\.yml sends visitors to container port 80/);
+});
+
+test('checks after deploy: API, TradingView and live prices are tested, problems become warnings', { skip: !SH }, async () => {
+  const run = async (env) => {
+    const root = scratch();
+    const webRoot = 'var/www/milan.com/html';
+    stage(root, webRoot, 'v1');
+    const r = await runOn(root, deploy.siteScript(CFG, SITE, { root: `/${webRoot}`, staged: true, ws: 'ws.milan.com', wwwOk: true, stamp: 'S1' }), { SNAP_API_WAIT: '0', ...env });
+    return { r, root, calls: read(root, 'calls.log') };
+  };
+  // all good
+  let { r, calls } = await run({});
+  assert.equal(r.fail, '', r.stdout);
+  assert.ok(r.markers.includes('@@STEP parts|ok|all answer'), r.markers.join('\n'));
+  assert.match(calls, /curl .*https:\/\/milan\.com\/api\//);
+  assert.match(calls, /curl .*https:\/\/milan\.com\/tv-static\/tv\.js/);
+  assert.match(calls, /curl .*-X POST .*https:\/\/milan\.com\/api\/tvscan\/global\/scan/);
+  const wsCall = calls.split('\n').find((l) => l.includes('https://ws.milan.com/'));
+  assert.ok(wsCall && !/ -sk /.test(wsCall), 'the ws. certificate is checked for real (no -k)');
+
+  // the 404s of the wrong nginx type, a backend that is down, and no certificate on ws.
+  ({ r } = await run({ FAKE_CODES: 'tvscan=404 tv-static=404 /api/=502 ws.milan.com=000' }));
+  assert.equal(r.fail, '', 'the website is up: nothing is put back');
+  assert.equal(r.done, 'https://milan.com');
+  const warns = r.markers.filter((m) => m.startsWith('@@WARN')).join('\n');
+  assert.match(warns, /The API \(https:\/\/milan\.com\/api\/\) answers 502: the backend on port 8083/);
+  assert.match(warns, /TradingView charts .* answer 404/);
+  assert.match(warns, /Live quotes .* answer 404/);
+  assert.match(warns, /Live prices: https:\/\/ws\.milan\.com does not answer with a valid certificate/);
+  assert.ok(r.markers.includes('@@STEP parts|warning|see the warnings'));
+
+  // a static website has no API: no extra checks
+  const root = scratch();
+  stage(root, 'var/www/milan.com/html', 'v1');
+  const s = await runOn(root, deploy.siteScript(CFG, { ...SITE, kind: 'normal' }, { root: '/var/www/milan.com/html', staged: true, ws: '', wwwOk: true, stamp: 'S1' }));
+  assert.equal(s.fail, '');
+  assert.doesNotMatch(read(root, 'calls.log'), /\/api\//);
+});
+
+test('.env check: localhost in a website built on this PC, missing keys, a backend reaching its database at localhost', () => {
+  const { checkEnv } = require('../src/env-check');
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'snapenv-'));
+  const w = (f, s) => { fs.mkdirSync(path.dirname(path.join(proj, f)), { recursive: true }); fs.writeFileSync(path.join(proj, f), s); };
+  const compose = { services: [{ name: 'backend', build: './server' }, { name: 'db', image: 'mongo:6' }] };
+  const dirs = { websites: [path.join(proj, 'web'), path.join(proj, 'pc')], backends: [path.join(proj, 'server')], compose };
+
+  // everything right: no warnings
+  w('web/.env', 'VITE_API_URL=https://king.com/api\n');
+  w('pc/.env.production', 'REACT_APP_API=https://king.com/api\n');
+  w('server/.env', 'MONGO_URL=mongodb://db:27017/king\nJWT_SECRET=x\n');
+  w('server/.env.example', 'MONGO_URL=\nJWT_SECRET=\n');
+  assert.deepEqual(checkEnv(proj, dirs), []);
+
+  // the usual mistakes
+  w('web/.env', 'VITE_API_URL=http://localhost:8082/api\nVITE_TITLE=King\n');
+  w('web/.env.example', 'VITE_API_URL=\nVITE_WS_URL=\n');
+  w('pc/.env.production.local', 'REACT_APP_API=http://127.0.0.1:8082\n');
+  w('server/.env', 'MONGO_URL=mongodb://localhost:27017/king\n');
+  const warns = checkEnv(proj, dirs);
+  assert.equal(warns.length, 5, warns.join('\n'));
+  assert.match(warns[0], /^web: VITE_API_URL in its \.env points to localhost/);
+  assert.match(warns[1], /^web: VITE_WS_URL is listed in \.env\.example but missing from its \.env\./);
+  assert.match(warns[2], /^pc: REACT_APP_API in its \.env points to localhost/, '.env.production.local wins over .env.production');
+  assert.match(warns[3], /^server: JWT_SECRET is listed in \.env\.example but missing/);
+  assert.match(warns[4], /^server: MONGO_URL reaches the database at localhost, but in Docker the database is the "db" container\. Use the service name .*mongodb:\/\/db:27017/);
+
+  // a folder already warned about localhost (Dockerfile switch) is not warned twice
+  assert.ok(!checkEnv(proj, { ...dirs, skipLocalhost: [path.join(proj, 'web')] }).some((x) => /^web: VITE_API_URL .* localhost/.test(x)));
+  // without a database container, a backend at localhost is not flagged (it may use a database outside Docker)
+  assert.ok(!checkEnv(proj, { ...dirs, compose: { services: [] } }).some((x) => /reaches the database/.test(x)));
+  // .env.example but no .env at all
+  fs.rmSync(path.join(proj, 'server/.env'));
+  assert.ok(checkEnv(proj, dirs).some((x) => /^server: there is a \.env\.example but no \.env/.test(x)));
+});
+
+// a fake docker for the database backup and the container rollback
+const SAFETY_DOCKER = `#!/bin/sh
+echo "docker $*" >> "$SNAP_ROOT/calls.log"
+case "$*" in
+  "compose version") exit 0;;
+  "ps -q --filter label=com.docker.compose.project=milan --filter label=com.docker.compose.service=db") echo dbcid;;
+  "exec dbcid sh -c "*) if [ -n "$FAKE_DUMP_FAIL" ]; then echo "mongodump: authentication failed" >&2; exit 1; fi; echo "DUMP-DATA-0123456789-0123456789-0123456789";;
+  "images --format "*) [ -n "$FAKE_NO_PREV" ] || printf '%s\n' milan-backend:serversnap-prev milan-web:serversnap-prev; printf '%s\n' milan-backend:latest milan-web:latest mongo:6 milanx-backend:serversnap-prev other-backend:serversnap-prev;;
+  "ps -a -q --filter"*) echo a; echo b;;
+  "ps -q --filter"*"status=running") echo a; echo b;;
+esac
+exit 0
+`;
+
+test('database backup before a Docker deploy: running databases are dumped on the server, the last 5 kept', { skip: !SH }, async () => {
+  const safety = require('../src/docker-safety');
+  const root = scratch();
+  fs.writeFileSync(path.join(root, 'bin/docker'), SAFETY_DOCKER, { mode: 0o755 });
+  const compose = { services: [{ name: 'backend', build: './server' }, { name: 'db', image: 'mongo:6' }, { name: 'pg', image: 'postgres:16' }, { name: 'cache', image: 'redis:7' }] };
+  assert.deepEqual(safety.databases(compose), [{ name: 'db', kind: 'mongo' }, { name: 'pg', kind: 'postgres' }]);
+
+  const b = safety.parseBackup((await runOn(root, safety.backupScript('milan', compose, 'S1'))).stdout);
+  assert.deepEqual(b.saved.map((x) => [x.service, x.file]), [['db', '/root/serversnap-deploy/db-backups/milan-db-S1.archive.gz']]);
+  assert.ok(b.saved[0].bytes > 20);
+  assert.deepEqual(b.skipped.map((x) => x.service), ['pg'], 'a database that is not running yet is skipped');
+  const zlib = require('zlib');
+  const dump = zlib.gunzipSync(fs.readFileSync(path.join(root, 'root/serversnap-deploy/db-backups/milan-db-S1.archive.gz'))).toString();
+  assert.match(dump, /^DUMP-DATA-/, 'the file is the real dump, gzipped');
+
+  // only the newest 5 stay
+  for (const s of ['S2', 'S3', 'S4', 'S5', 'S6', 'S7']) await runOn(root, safety.backupScript('milan', compose, s));
+  assert.equal(fs.readdirSync(path.join(root, 'root/serversnap-deploy/db-backups')).filter((f) => f.startsWith('milan-db-')).length, 5);
+
+  // a failing dump is reported with its reason, and leaves no empty file behind
+  const f = safety.parseBackup((await runOn(root, safety.backupScript('milan', compose, 'BAD'), { FAKE_DUMP_FAIL: '1' })).stdout);
+  assert.deepEqual(f.failed, [{ service: 'db', why: 'mongodump: authentication failed' }]);
+  assert.ok(!exists(root, 'root/serversnap-deploy/db-backups/milan-db-BAD.archive.gz'));
+  assert.ok(!exists(root, 'root/serversnap-deploy/db-backups/milan-db-BAD.archive.gz.err'));
+  // no database in the project: nothing to do
+  assert.equal(safety.backupScript('milan', { services: [{ name: 'web', build: './web' }] }, 'S1'), 'true');
+});
+
+test('container rollback: the images of the previous deploy come back, pressing again switches back', { skip: !SH }, async () => {
+  const safety = require('../src/docker-safety');
+  const root = scratch();
+  fs.writeFileSync(path.join(root, 'bin/docker'), SAFETY_DOCKER, { mode: 0o755 });
+  fs.mkdirSync(path.join(root, 'srv/milan'), { recursive: true });
+  const cfg = { project: 'milan', remoteDir: '/srv/milan' };
+  const r = await runOn(root, safety.rollbackScript(cfg));
+  assert.equal(r.fail, '', r.stdout + r.stderr);
+  assert.equal(r.done, '2');
+  assert.ok(r.markers.includes('@@COUNT 2/2'));
+  const calls = read(root, 'calls.log');
+  // swap: newer -> swap, previous -> latest, swap -> previous (so Roll back again switches back)
+  assert.match(calls, /docker tag milan-backend:latest milan-backend:serversnap-swap\ndocker tag milan-backend:serversnap-prev milan-backend:latest\ndocker tag milan-backend:serversnap-swap milan-backend:serversnap-prev/);
+  assert.match(calls, /docker tag milan-web:serversnap-prev milan-web:latest/);
+  assert.doesNotMatch(calls, /milanx-backend|other-backend|mongo:6 /, 'only this project\'s images');
+  assert.match(calls, /docker compose -p milan up -d --no-build/, 'no build on the server');
+
+  // nothing kept yet
+  const none = await runOn(root, safety.rollbackScript(cfg), { FAKE_NO_PREV: '1' });
+  assert.match(none.fail, /no previous version of milan on the server yet/);
+  // project folder missing
+  const gone = await runOn(root, safety.rollbackScript({ project: 'milan', remoteDir: '/srv/nope' }));
+  assert.match(gone.fail, /\/srv\/nope is not on the server/);
+});
+
+test('DNS helper: lists every record the websites need, with what to add', async () => {
+  const dns = require('../src/dns-helper');
+  const cfg = { sites: [
+    { id: 'graborders', folder: 'graborders', enabled: true, domain: 'indiaallvorafx.site', www: true, kind: 'trading', ws: true },
+    { id: 'PC', folder: 'PC', enabled: true, domain: 'pc.indiaallvorafx.site', www: true, kind: 'trading', ws: true },
+    { id: 'admin', folder: 'admin', enabled: false, domain: 'admin.indiaallvorafx.site', kind: 'proxy' },
+    { id: 'shop', folder: 'shop', enabled: true, domain: 'shop.example.co', www: false, kind: 'site', skipDnsCheck: true },
+  ] };
+  assert.deepEqual(dns.neededRecords(cfg).map((r) => [r.name, r.host, r.zone, r.required]), [
+    ['indiaallvorafx.site', '@', 'indiaallvorafx.site', true],
+    ['www.indiaallvorafx.site', 'www', 'indiaallvorafx.site', false],
+    ['ws.indiaallvorafx.site', 'ws', 'indiaallvorafx.site', true],
+    ['pc.indiaallvorafx.site', 'pc', 'indiaallvorafx.site', true],
+    ['www.pc.indiaallvorafx.site', 'www.pc', 'indiaallvorafx.site', false],
+    ['shop.example.co', 'shop', 'example.co', true],
+  ], 'ws. only once, switched-off websites left out');
+
+  // the situation from today: ws. and www.pc. missing, one pointing elsewhere
+  const answers = { 'indiaallvorafx.site': ['1.2.3.4'], 'www.indiaallvorafx.site': ['1.2.3.4'], 'pc.indiaallvorafx.site': ['9.9.9.9'] };
+  const check = async (name) => { const ips = answers[name] || []; return { ok: ips.length > 0 && ips.every((x) => x === '1.2.3.4'), ips, serverIps: ['1.2.3.4'] }; };
+  const r = await dns.dnsReport(cfg, 'srv', check);
+  assert.deepEqual(r.serverIps, ['1.2.3.4']);
+  assert.deepEqual(r.records.map((x) => [x.name, x.status]), [
+    ['indiaallvorafx.site', 'ok'], ['www.indiaallvorafx.site', 'ok'], ['ws.indiaallvorafx.site', 'missing'],
+    ['pc.indiaallvorafx.site', 'wrong'], ['www.pc.indiaallvorafx.site', 'missing'], ['shop.example.co', 'skipped'],
+  ]);
+});
+
+// ---------- SSH: log in with a key only ----------
+async function sshdSetup({ include = false, keysBrokenWhenKeysOnly = false } = {}) {
+  const { startServer } = require('./harness');
+  const { Remote } = require('../src/ssh');
+  const root = scratch();
+  fs.mkdirSync(path.join(root, 'etc/ssh'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'home'), { recursive: true });
+  const original = `${include ? 'Include /etc/ssh/sshd_config.d/*.conf\n' : ''}PasswordAuthentication yes\nX11Forwarding yes\n`;
+  fs.writeFileSync(path.join(root, 'etc/ssh/sshd_config'), original);
+  const srv = await startServer({ sshdRoot: root, keysBrokenWhenKeysOnly, env: { SNAP_ROOT: posix(root), HOME: `${posix(root)}/home`, PATH: `${path.dirname(SH)};${process.env.PATH}` } });
+  const login = async (privateKey) => {
+    const r = new Remote({ host: '127.0.0.1', port: srv.port, username: 'u', ...(privateKey ? { privateKey } : { password: srv.password }) });
+    await r.connect();
+    r.priv = 'root';
+    return r;
+  };
+  const saved = [];
+  const keyFile = path.join(root, 'server.key');
+  const deps = {
+    server: { authType: 'password', username: 'u', password: srv.password },
+    connectWith: login,
+    makeKeyPair: () => require('../src/clients').makeKeyPair('serversnap-test'),
+    saveKey: (k) => { fs.writeFileSync(keyFile, k); return keyFile; },
+    saveServer: (p) => saved.push(p),
+  };
+  return { root, srv, login, saved, deps, original, keyFile };
+}
+
+test('SSH keys only: key added and tested, passwords refused, and back on again', { skip: !SH, timeout: 120000 }, async () => {
+  const h = require('../src/ssh-harden');
+  const t = await sshdSetup();
+  try {
+    const steps = [];
+    const r = await h.switchToKeys({ ...t.deps, say: (m) => steps.push(m) });
+    assert.equal(r.newKey, true);
+    assert.equal(r.keyPath, t.keyFile);
+    assert.match(fs.readFileSync(t.keyFile, 'utf8'), /BEGIN OPENSSH PRIVATE KEY/, 'a normal OpenSSH key, usable with ssh -i');
+    assert.deepEqual(t.saved, [{ authType: 'key', keyPath: t.keyFile, sudoPassword: t.srv.password }], 'not root: the password stays for sudo');
+    assert.equal(steps.length, 4);
+    // the server: own file, read first
+    assert.match(read(t.root, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'), /^PasswordAuthentication no$/m);
+    assert.ok(read(t.root, 'etc/ssh/sshd_config').startsWith('# ServerSnap: keys only\nInclude /etc/ssh/sshd_config.d/*.conf\n'));
+    assert.match(read(t.root, 'home/.ssh/authorized_keys'), /^ssh-ed25519 \S+ serversnap-test$/m);
+    // passwords are refused now, the key works
+    await assert.rejects(t.login(null));
+    const k = await t.login(fs.readFileSync(t.keyFile, 'utf8'));
+    const st = require('../src/deploy').parseKv(await k.run(h.statusScript()));
+    assert.equal(st.keysonly, '1');
+    assert.equal(st.keys, '1');
+    // and back on: the file goes, sshd_config is exactly as before
+    assert.equal(h.marker((await k.exec('bash -s', { root: true, stdin: h.passwordsBackScript() })).stdout), null);
+    k.close();
+    assert.ok(!exists(t.root, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'));
+    assert.equal(read(t.root, 'etc/ssh/sshd_config'), t.original);
+    (await t.login(null)).close();
+  } finally { t.srv.close(); }
+});
+
+test('SSH keys only: never locks you out (bad key, or keys broken by the change)', { skip: !SH, timeout: 120000 }, async () => {
+  const h = require('../src/ssh-harden');
+  // 1. the new key cannot log in: nothing changes, the key is taken out again
+  let t = await sshdSetup({ include: true });
+  try {
+    const other = require('../src/clients').makeKeyPair('other').privateKey;
+    const connectWith = (pk) => t.login(pk ? other : null);
+    await assert.rejects(h.switchToKeys({ ...t.deps, connectWith }), /new key could not log in .*Nothing was changed: the password still works/);
+    assert.deepEqual(t.saved, []);
+    assert.ok(!exists(t.root, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'));
+    assert.equal(read(t.root, 'home/.ssh/authorized_keys').trim(), '', 'the unused key was removed');
+    assert.equal(read(t.root, 'etc/ssh/sshd_config'), t.original, 'sshd_config with Include is never touched');
+    (await t.login(null)).close();
+  } finally { t.srv.close(); }
+
+  // 2. the key works before, but not after the change: password login is turned back on by itself
+  t = await sshdSetup({ keysBrokenWhenKeysOnly: true });
+  try {
+    await assert.rejects(h.switchToKeys(t.deps), /key login did not work .*password login was turned back on/);
+    assert.deepEqual(t.saved.map((p) => p.authType), ['key', 'password'], 'ServerSnap goes back to the password too');
+    assert.ok(!exists(t.root, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'));
+    assert.equal(read(t.root, 'etc/ssh/sshd_config'), t.original);
+    (await t.login(null)).close();
+  } finally { t.srv.close(); }
+
+  // 3. a server without /etc/ssh/sshd_config: refused, nothing changed
+  t = await sshdSetup();
+  try {
+    fs.rmSync(path.join(t.root, 'etc/ssh/sshd_config'));
+    await assert.rejects(h.switchToKeys(t.deps), /sshd_config is missing.*The password still works/);
+    (await t.login(null)).close();
+  } finally { t.srv.close(); }
+  // only real public keys are accepted
+  assert.throws(() => h.addKeyScript("ssh-ed25519 AAAA'; rm -rf / #"), /Not an SSH public key/);
+});
+
+test('SSH: "Turn password login back on" also clears the Lockdown password lines, keeps its SSH port', { skip: !SH }, async () => {
+  const h = require('../src/ssh-harden');
+  const root = scratch();
+  fs.mkdirSync(path.join(root, 'etc/ssh/sshd_config.d'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'etc/ssh/sshd_config'), '# ServerSnap: keys only\nInclude /etc/ssh/sshd_config.d/*.conf\nX11Forwarding yes\n');
+  fs.writeFileSync(path.join(root, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'), 'PasswordAuthentication no\n');
+  fs.writeFileSync(path.join(root, 'etc/ssh/sshd_config.d/00-serversnap.conf'), '# Made by ServerSnap\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nPort 2222\n');
+  const r = await runOn(root, h.passwordsBackScript());
+  assert.equal(h.marker(r.stdout), null, r.stdout + r.stderr);
+  assert.ok(!exists(root, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'));
+  assert.equal(read(root, 'etc/ssh/sshd_config.d/00-serversnap.conf'), '# Made by ServerSnap\nPort 2222\n');
+  assert.equal(read(root, 'etc/ssh/sshd_config'), 'X11Forwarding yes\n', 'the Include line ServerSnap added is taken out again');
 });

@@ -94,3 +94,27 @@ function confirmBox(title, text, okLabel = 'OK', danger = false) {
 
 $('#modal').addEventListener('mousedown', (e) => { if (e.target.id === 'modal') closeModal(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+// ---------- Settings: update ServerSnap from a file (no installer) ----------
+function updateCard(appName) {
+  const body = h('div', { class: 'muted small' }, 'Checking…');
+  const card = h('div', { class: 'card' }, h('h2', {}, `Update ${appName}`), body);
+  (async () => {
+    const info = await api.call('update:info').catch(() => null);
+    if (!info) { fill(body, ''); return; }
+    if (!info.installed) { fill(body, 'Updates work in the installed app (this one runs from its source folder).'); return; }
+    const btn = h('button', { class: 'btn primary' }, 'Choose the update file…');
+    btn.addEventListener('click', async () => {
+      const file = await safe(() => api.call('update:pick'));
+      if (!file) return;
+      btn.disabled = true;
+      fill(body, h('div', {}, h('div', { class: 'muted' }, 'Checking the update…'), h('div', { class: 'bar indeterminate' }, h('i'))));
+      const r = await safe(() => api.call('update:install', file));
+      if (r) fill(body, h('div', { class: 'note' }, `✅ Version ${r.version} is ready. ${appName} closes and opens again by itself in a few seconds.`));
+      else { btn.disabled = false; fill(body, h('div', {}, `You have version ${info.version}.`), h('div', { style: 'margin-top:8px' }, btn)); }
+    });
+    fill(body, h('div', {}, `You have version ${info.version}. Choose the file ${appName === 'ServerSnap' ? 'ServerSnap-update' : 'ServerSnap-Client-update'}-<version>.zip: no installer runs, so Windows does not block it. Your servers and settings stay as they are.`),
+      h('div', { style: 'margin-top:8px' }, btn));
+  })();
+  return card;
+}

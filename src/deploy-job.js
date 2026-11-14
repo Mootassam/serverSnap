@@ -9,6 +9,10 @@ const local = require('./deploy-local');
 const { KINDS } = require('./nginx-templates');
 const sync = require('./deploy-sync');
 const dataLoad = require('./deploy-data');
+const dockerFix = require('./dockerfile-fix');
+const watchdog = require('./watchdog');
+const envCheck = require('./env-check');
+const safety = require('./docker-safety');
 
 const LONG = 60 * 60 * 1000;
 const SEND_TRIES = 3;
@@ -111,8 +115,37 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
     }
   }
 
+  // ---------- website Dockerfiles that run npm install / npm run build: never on the server ----------
+  let sb = { fixed: [], cannot: [] };
+  if (doDocker) {
+    sb = dockerFix.fixServerBuilds(folder, compose);
+    for (const x of sb.fixed) {
+      say(`${x.folder}: its Dockerfile ran npm install / npm run build on the server. Switched it to the short nginx Dockerfile ` +
+        `(COPY ./${x.output}): it is now built on this PC. Old file kept as ${x.folder}\\Dockerfile${dockerFix.BACKUP}` +
+        `${x.wroteConf ? `; nginx.conf created (port ${x.port})` : ''}${x.fixedIgnore ? `; removed "${x.output}" from .dockerignore` : ''}.`, 'warn');
+    }
+    for (const x of [...sb.fixed, ...sb.cannot]) for (const w of x.warnings) { problems.push(w); say(w, 'warn'); }
+    if (sb.cannot.length) {
+      throw new Error('Stopped before changing anything on the server, so no website is built there. ' +
+        sb.cannot.map((x) => `${x.folder}: ${x.reasons.join('; ')}.`).join(' '));
+    }
+  }
+
   // ---------- containers that only copy a finished build (admin): build them here too ----------
   const prebuilt = doDocker ? deploy.prebuiltServices(folder, compose) : [];
+
+  // ---------- .env files: nothing pointing to localhost, nothing missing ----------
+  {
+    const websites = [
+      ...sites.filter((s) => KINDS[s.kind].static && s.build === 'build').map((s) => path.join(folder, s.folder)),
+      ...prebuilt.map((p) => path.join(folder, p.folder)),
+    ];
+    const backends = doDocker ? (compose.services || []).filter((s) => s.build)
+      .map((s) => path.join(folder, String(s.build).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, '')))
+      .filter((d) => !websites.includes(d) && !cfg.sites.some((x) => path.join(folder, x.folder) === d)) : [];
+    const skipLocalhost = [...sb.fixed, ...sb.cannot].filter((x) => x.warnings.length).map((x) => path.join(folder, x.folder));
+    for (const w of envCheck.checkEnv(folder, { websites, backends, compose, skipLocalhost })) { problems.push(w); say(w, 'warn'); }
+  }
   for (const p of prebuilt) {
     const id = `prebuilt:${p.service}:build`;
     const dir = path.join(folder, p.folder);
@@ -209,6 +242,15 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
         onBytes: (b, total) => step('upload', null, 'running', `${Math.round((b / total) * 100)}%`),
       }));
       step('upload', null, 'ok', up.sent ? `${up.sent} file${up.sent === 1 ? '' : 's'} · ${(up.bytes / 1048576).toFixed(1)} MB` : 'nothing changed');
+      // a copy of every running database, on the server, before anything changes
+      if (safety.databases(compose).length) {
+        step('dbbackup', 'Back up the databases before the deploy', 'running');
+        const b = safety.parseBackup((await remote.exec('bash -s', { root: true, stdin: safety.backupScript(cfg.project, compose, stamp), timeoutMs: 60 * 60 * 1000, signal })).stdout);
+        for (const x of b.saved) say(`Database "${x.service}" backed up: ${x.file} (${(x.bytes / 1048576).toFixed(1)} MB). The last ${safety.KEEP} are kept.`);
+        for (const x of b.skipped) say(`Database "${x.service}": ${x.why}.`);
+        for (const x of b.failed) { const m = `Database "${x.service}" could not be backed up before the deploy: ${x.why}`; problems.push(m); say(m, 'warn'); }
+        step('dbbackup', null, b.failed.length ? 'warning' : 'ok', b.saved.length ? `${b.saved.length} saved on the server` : 'nothing running yet');
+      }
       if (data) await dataLoad.loadData(remote, cfg, compose, data, { say, step, signal, stamp });
       if (cleanup) await remote.exec(sync.keepPreviousScript(cfg.project), { root: true, timeoutMs: 60000, signal });
       step('up:docker', 'Build and start the containers (can take a few minutes)', 'running');
@@ -275,11 +317,47 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
         say(`${site.domain}: ${err.message}`, 'error');
       }
     }
+
+    // ---------- Auto-repair: on by default once something is live ----------
+    if (urls.length || doDocker) await ensureAutoRepair(remote, sites, { say, step });
   } finally {
     remote.close();
   }
   const status = !problems.length ? 'ok' : failed && !urls.length && !doDocker ? 'failed' : 'partial';
   return { status, urls, problems };
+}
+
+// Switches Auto-repair on when it was never set up. Switched off by hand = left off.
+async function ensureAutoRepair(remote, sites, { say, step }) {
+  try {
+    const st = watchdog.parseStatus(await remote.run(watchdog.statusScript(), { root: true, timeoutMs: 30000 }));
+    if (st.on) return;
+    if (st.offByHand) { say('Auto-repair is off because it was switched off by hand. Switch it on in the Auto-repair tile.'); return; }
+    step('autorepair', 'Switch on Auto-repair', 'running');
+    await remote.run(watchdog.installScript(watchdog.deployDefaults(sites)), { root: true, timeoutMs: 60000 });
+    step('autorepair', null, 'ok', 'checks every minute');
+    say('Auto-repair is now on: every minute it restarts crashed containers and a stopped nginx, and cleans a full disk, even when this PC is off.');
+  } catch (err) {
+    if (err.code === 'ABORTED' || err.code === 'CONNECTION_LOST') throw err;
+    say(`Could not switch on Auto-repair: ${err.message}. Switch it on in the Auto-repair tile.`, 'warn');
+  }
+}
+
+// Puts back the containers of the previous Docker deploy (run again to switch back).
+async function runDockerRollback({ folder, connect, signal, onEvent }) {
+  const say = (msg, level = 'info') => onEvent({ type: 'log', level, msg, at: Date.now() });
+  const step = (id, label, status, detail) => onEvent({ type: 'item', item: { id, label: label || id, status, detail: detail || '' } });
+  const cfg = deploy.load(folder);
+  if (!cfg.docker) throw new Error('This project does not use Docker.');
+  const remote = await connect();
+  try {
+    const r = await runScript(remote, safety.rollbackScript(cfg), { say, step, signal, stepPrefix: 'docker' });
+    if (r.fail) throw new Error(r.fail);
+    say(`Containers of the previous deploy are running again (${r.count || '?'} running). The databases were not changed; their backups are in ${safety.STATE_DIR}/db-backups on the server.`);
+    return { status: 'ok' };
+  } finally {
+    remote.close();
+  }
 }
 
 // Rollback of one website (files + nginx file from before the last deploy).
@@ -304,4 +382,4 @@ async function runRollback({ folder, siteId, connect, signal, onEvent }) {
   }
 }
 
-module.exports = { runDeploy, runRollback, runScript, stampNow };
+module.exports = { runDeploy, runRollback, runDockerRollback, runScript, stampNow };

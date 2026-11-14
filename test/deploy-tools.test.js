@@ -295,8 +295,20 @@ test('watchdog: starts crashed containers, leaves stopped ones, restarts a 502 s
   assert.deepEqual(st.config.projects, ['king']);
   assert.deepEqual(st.config.sites, [{ url: 'https://king.com/api/', port: 8082 }]);
   assert.equal(st.events[0].kind, 'gave_up', 'newest first');
+  assert.equal(st.offByHand, false);
   await runIn(root, watchdog.removeScript());
-  assert.equal(watchdog.parseStatus((await runIn(root, watchdog.statusScript())).stdout).on, false);
+  const off = watchdog.parseStatus((await runIn(root, watchdog.statusScript())).stdout);
+  assert.equal(off.on, false);
+  assert.equal(off.offByHand, true, 'switched off by hand is remembered, so a deploy leaves it off');
+  await runIn(root, watchdog.installScript(cfg));
+  assert.equal(watchdog.parseStatus((await runIn(root, watchdog.statusScript())).stdout).offByHand, false, 'switching it on again forgets it');
+
+  // what a deploy switches on by default
+  assert.deepEqual(watchdog.deployDefaults([
+    { domain: 'king.com', kind: 'trading', ssl: true },
+    { domain: 'app.king.com', kind: 'proxy', port: 3013, ssl: false },
+    { domain: '', kind: 'normal' },
+  ]), { projects: [], containers: true, nginx: true, disk: true, sites: [{ url: 'https://king.com/', port: 0 }, { url: 'http://app.king.com/', port: 3013 }] });
 });
 
 // ---------- .env editor ----------

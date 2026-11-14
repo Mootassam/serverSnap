@@ -309,6 +309,7 @@ function registerIpc() {
   handle('jobs:stop', (jobId) => { const j = jobs.get(jobId); if (j && j.state === 'running') j.controller.abort(); return true; });
   handle('backups:open', (dir) => shell.openPath(dir));
   handle('settings:get', () => ({ ...data.settings, defaultDownloadRoot: path.join(app.getPath('documents'), 'ServerSnap Client'), version: app.getVersion(), logFile }));
+  require('./src/updater').registerIpc(handle, { app, dialog, getWin: () => win, appDir: __dirname, isBusy: () => [...jobs.values()].some((j) => j.state === 'running') });
   handle('settings:set', (input) => {
     for (const k of ['downloadRoot', 'autoDownload', 'keep', 'closeToTray', 'startWithWindows']) if (input[k] !== undefined) data.settings[k] = input[k];
     data.settings.keep = Math.max(1, Math.min(365, Number(data.settings.keep) || 14));

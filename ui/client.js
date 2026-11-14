@@ -204,6 +204,7 @@ async function renderSettings(main) {
   const boot = h('input', { type: 'checkbox', checked: st.startWithWindows });
   fill(main,
     h('div', { class: 'head' }, h('div', { class: 'grow' }, h('h1', {}, 'Settings'), h('div', { class: 'meta' }, `ServerSnap Client ${st.version}`))),
+    updateCard('ServerSnap Client'),
     h('div', { class: 'card' }, h('h2', {}, 'Downloads'),
       h('label', { class: 'check' }, auto, h('div', { class: 't' }, h('b', {}, 'Download new backups automatically'), h('div', { class: 'muted small' }, 'Checks every 30 minutes while the app is open or in the tray.'))),
       h('div', { class: 'grid2', style: 'margin-top:12px' },

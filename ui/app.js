@@ -749,6 +749,12 @@ function deployCard(s, d) {
       `${m.folder} (${m.domain || 'no domain yet'}): its code uses ${m.found.join(', ')}, but its nginx type is "${KIND_LABEL[m.kind] || m.kind}". ` +
       'Those parts answer 404 and live prices do not connect. ' +
       (m.canFix ? 'ServerSnap switches it to "Trading" by itself on the next deploy (make sure ws.<your domain> points to this server).' : 'No API port is set: open Edit, set it and choose "Trading".'))),
+    (d.serverBuilds || []).map((x) => h('div', { class: x.canFix ? 'note' : 'note bad' },
+      `${x.folder} (container "${x.service}"): its Dockerfile runs npm install / npm run build on the server (slow, and small servers run out of memory). ` +
+      (x.canFix
+        ? `ServerSnap switches it on the next Docker deploy to the short nginx Dockerfile (COPY ./${x.output}) and builds it on this PC. The old Dockerfile is kept as Dockerfile.before-serversnap.`
+        : `ServerSnap cannot switch it yet, so Docker deploys stop until this is fixed: ${x.reasons.join('; ')}.`),
+      x.warnings.length ? h('div', { style: 'margin-top:4px' }, `⚠ ${x.warnings.join('. ')}.`) : null)),
     sites.length ? h('table', { style: 'margin-top:10px' },
       h('tr', {}, h('th', {}, 'Website'), h('th', {}, 'Domain'), h('th', {}, 'nginx'), h('th', {}, 'HTTPS'), h('th', {})),
       sites.map((x) => h('tr', {},
@@ -763,6 +769,8 @@ function deployCard(s, d) {
     h('div', { class: 'card-tools' },
       d.saved && sites.length ? h('button', { class: 'btn small', onclick: () => domainModal(s, d) }, 'Change domain') : null,
       d.saved && c.docker ? h('button', { class: 'btn small', onclick: () => envModal(s, d) }, 'Settings (.env)') : null,
+      d.saved && sites.length ? h('button', { class: 'btn small', onclick: () => dnsModal(s, d) }, 'Check DNS') : null,
+      d.saved && c.docker && last ? h('button', { class: 'btn small', onclick: () => rollbackDocker(s, d) }, 'Roll back containers') : null,
       h('button', { class: 'btn small ghost', onclick: () => api.call('deploy:openFolder', d.folder) }, 'Open folder'),
       h('span', { class: 'grow-1' }),
       remove));
@@ -889,6 +897,12 @@ async function startDeploy(s, d, mode, siteIds) {
   if (!ok) return;
   if (ok.data && !(await confirmBox('Replace the data on the server?', `The database${ok.data.items.filter((i) => i.type === 'database').length > 1 ? 's' : ''} of ${c.project} on ${s.name} will hold the backup's data. A safety copy of the current data is made first.`, 'Yes, deploy with the backup', true))) return;
   const j = await safe(() => api.call('deploy:run', s.id, d.folder, mode, siteIds || null, ok));
+  if (j) { state.jobs.set(j.id, j); go({ name: 'activity' }); }
+}
+
+async function rollbackDocker(s, d) {
+  if (!(await confirmBox(`Roll back the containers of ${d.config.project}?`, 'The containers of the previous Docker deploy (backend, admin…) start again. Press it again to switch back to the newer ones. Databases are not changed: a backup of each one is made on the server before every Docker deploy.', 'Roll back'))) return;
+  const j = await safe(() => api.call('deploy:rollbackDocker', s.id, d.folder));
   if (j) { state.jobs.set(j.id, j); go({ name: 'activity' }); }
 }
 
@@ -1092,6 +1106,7 @@ function securityTab(s) {
           'Note: ports that Docker publishes skip the ufw firewall, so the fix is in docker-compose.yml.')),
       btn)),
     body,
+    sshCard(s),
     shieldCard(s),
     privacyCard(s));
 }
@@ -1206,7 +1221,9 @@ function privacyView(s, c, refresh) {
 }
 
 async function lockdownModal(s, c) {
-  const keyOnly = h('input', { type: 'checkbox', checked: c.keys > 0 && c.passwordLogin, disabled: c.keys < 1 });
+  // ServerSnap itself logging in with the password would be locked out: the SSH login card makes its key first
+  const usesPassword = s.authType !== 'key';
+  const keyOnly = h('input', { type: 'checkbox', checked: !usesPassword && c.keys > 0 && c.passwordLogin, disabled: usesPassword || c.keys < 1 });
   const f2b = h('input', { type: 'checkbox', checked: !c.fail2banOn });
   const fw = h('input', { type: 'checkbox', checked: !c.ufwOn });
   const portOn = h('input', { type: 'checkbox', checked: c.port === 22 });
@@ -1215,7 +1232,9 @@ async function lockdownModal(s, c) {
   const ok = await new Promise((resolve) => {
     const done = (v) => { closeModal(); resolve(v); };
     openModal(h('h1', {}, 'Lock down ' + s.name),
-      item(keyOnly, 'Key-only SSH (no password login)', c.keys < 1 ? 'Turned off here: no SSH key is installed, so this would lock you out. Add your key first.' : 'Only your SSH key works. Password guessing becomes useless.'),
+      item(keyOnly, 'Key-only SSH (no password login)', usesPassword
+        ? 'Turned off here: ServerSnap logs in with the password and would be locked out. Use "Use a key and turn off password login" in the SSH login card instead: it makes ServerSnap\'s key, tests it, then turns passwords off.'
+        : c.keys < 1 ? 'Turned off here: no SSH key is installed, so this would lock you out. Add your key first.' : 'Only your SSH key works. Password guessing becomes useless.'),
       h('label', { class: 'check' }, portOn, h('div', { class: 't' }, h('b', {}, 'Move SSH off port 22 to'), ' ', portNum,
         h('div', { class: 'muted small' }, 'Bots stop finding it. ServerSnap keeps 22 open until you confirm the new port works.'))),
       item(f2b, 'fail2ban', 'Auto-bans an IP after 6 wrong SSH tries.'),
@@ -1745,6 +1764,7 @@ async function renderSettings(main) {
   };
   fill(main, 
     h('div', { class: 'head' }, h('div', { class: 'grow' }, h('h1', {}, 'Settings'), h('div', { class: 'meta' }, `ServerSnap ${st.version}`))),
+    updateCard('ServerSnap'),
     h('div', { class: 'card' }, h('h2', {}, 'Backup folder'),
       h('label', { class: 'field' }, 'Where backups are kept (each server can also have its own)',
         h('div', { class: 'row' }, h('div', { style: 'flex:1' }, root),

@@ -9,6 +9,7 @@ const path = require('path');
 const { q } = require('./shell');
 const { parseCompose, parseEnv, exposedDatabases } = require('./compose');
 const { KINDS, TRADING_WS, FWD_PROTO, TUNING, fillTemplate } = require('./nginx-templates');
+const { serverBuilds } = require('./dockerfile-fix');
 
 const CONFIG_FILE = 'snap.json';
 const STATE_DIR = '/root/serversnap-deploy';
@@ -177,6 +178,7 @@ function detect(folder) {
     compose: compose ? { file: compose.file, services: compose.services } : null,
     exposed: compose ? exposedDatabases(compose) : [],
     tradingMismatch: saved ? tradingMismatches(folder, normalize(saved, suggestion)) : [],
+    serverBuilds: compose ? serverBuilds(folder, compose) : [],
     folders: sites,
   };
 }
@@ -688,8 +690,48 @@ else
   warn "curl is not installed: skipped the final check."
   step check warning "not checked"
 fi
+${partsCheck(site)}
 echo "@@DONE $PROTO://$D"
 `;
+}
+
+// After the home page answers: the parts behind it (API, TradingView, live prices) answer too.
+// Problems are warnings: the website itself is up, so nothing is put back.
+// Runs from the server through nginx (--resolve to 127.0.0.1), so it tests this server's setup.
+function partsCheck(site) {
+  const api = site.kind === 'trading' || site.kind === 'site';
+  const trading = site.kind === 'trading';
+  if (!api) return '';
+  return `# --- the parts behind the home page ---
+if command -v curl >/dev/null 2>&1; then
+  step parts running "Check the API${trading ? ', TradingView and live prices' : ''}"
+  BAD=0
+  WAIT=\${SNAP_API_WAIT:-5}
+  hit() { curl -sk -o /dev/null -w '%{http_code}' --max-time 20 --resolve "$D:443:127.0.0.1" --resolve "$D:80:127.0.0.1" "$@"; }
+  # the backend may still be starting after a Docker deploy: give it about 30 seconds
+  for i in 1 2 3 4 5 6; do
+    code=$(hit "$PROTO://$D/api/")
+    case "$code" in 000|502|503|504) [ "$i" -lt 6 ] && sleep "$WAIT";; *) break;; esac
+  done
+  echo ">>> $PROTO://$D/api/ answered $code"
+  case "$code" in 000|502|503|504) BAD=1; warn "The API ($PROTO://$D/api/) answers $code: the backend on port ${Number(site.backendPort) || '?'} is not running or not answering. See its logs in the Docker tab.";; esac
+${trading ? `  code=$(hit "$PROTO://$D/tv-static/tv.js")
+  echo ">>> $PROTO://$D/tv-static/tv.js answered $code"
+  case "$code" in 2*) ;; 404) BAD=1; warn "TradingView charts ($PROTO://$D/tv-static/) answer 404: the nginx file has no TradingView block.";;
+    *) BAD=1; warn "TradingView charts ($PROTO://$D/tv-static/) answer $code: this server could not reach TradingView (DNS or internet on the server).";; esac
+  code=$(hit -X POST -H 'Content-Type: application/json' --data '{"columns":["close"],"range":[0,1]}' "$PROTO://$D/api/tvscan/global/scan")
+  echo ">>> $PROTO://$D/api/tvscan/global/scan answered $code"
+  case "$code" in 2*) ;; 404) BAD=1; warn "Live quotes ($PROTO://$D/api/tvscan/) answer 404: the nginx file has no TradingView block.";;
+    *) BAD=1; warn "Live quotes ($PROTO://$D/api/tvscan/) answer $code: this server could not reach TradingView.";; esac
+  if [ -n "$WS" ]; then
+    # no -k: the certificate of $WS must really be valid, or browsers refuse the live prices
+    WSP=http; [ "$PROTO" = https ] && WSP=https
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --resolve "$WS:443:127.0.0.1" --resolve "$WS:80:127.0.0.1" "$WSP://$WS/")
+    echo ">>> $WSP://$WS/ answered $code"
+    [ "$code" = 000 ] && { BAD=1; warn "Live prices: $WSP://$WS does not answer with a valid certificate. Check its DNS record, then deploy again."; }
+  fi` : ''}
+  if [ "$BAD" = 0 ]; then step parts ok "all answer"; else step parts warning "see the warnings"; fi
+fi`;
 }
 
 // Puts back the website files and nginx file from before the last deploy.

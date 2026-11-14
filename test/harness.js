@@ -88,8 +88,29 @@ function serveSftp(sftp, root) {
   });
 }
 
+// sshdRoot: acts like a real sshd configured from files under that folder:
+//   - publickey: accepted when the key is in <sshdRoot>/home/.ssh/authorized_keys (full shell)
+//   - password: refused once <sshdRoot>/etc/ssh/sshd_config.d/00-serversnap-keys-only.conf exists
+//   - keysBrokenWhenKeysOnly: a server where the keys-only change also breaks key logins (tests the undo)
+function sshdAuth(ctx, { sshdRoot, password, keysBrokenWhenKeysOnly }) {
+  const keysOnly = fs.existsSync(path.join(sshdRoot, 'etc/ssh/sshd_config.d/00-serversnap-keys-only.conf'));
+  if (ctx.method === 'publickey') {
+    let lines = [];
+    try { lines = fs.readFileSync(path.join(sshdRoot, 'home/.ssh/authorized_keys'), 'utf8').split('\n'); } catch (_) { /* no keys yet */ }
+    const k = lines.map((l) => { try { const p = utils.parseKey(l.trim()); return p instanceof Error ? null : p; } catch (_) { return null; } })
+      .find((p) => p && p.type === ctx.key.algo && p.getPublicSSH().equals(ctx.key.data));
+    if (k && !(keysOnly && keysBrokenWhenKeysOnly)) {
+      if (ctx.signature && k.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true) return ctx.reject(['publickey']);
+      return ctx.accept();
+    }
+    return ctx.reject(keysOnly ? ['publickey'] : ['publickey', 'password']);
+  }
+  if (ctx.method === 'password' && !keysOnly && ctx.password === password) return ctx.accept();
+  return ctx.reject(keysOnly ? ['publickey'] : ['publickey', 'password']);
+}
+
 // keyUsers: { username: publicKeyString } -> those users log in with that key and only get SFTP in sftpRoot.
-function startServer({ password = 'secret', env = {}, keyUsers = {}, sftpRoot = null } = {}) {
+function startServer({ password = 'secret', env = {}, keyUsers = {}, sftpRoot = null, sshdRoot = null, keysBrokenWhenKeysOnly = false } = {}) {
   const hostKey = utils.generateKeyPairSync('ed25519').private;
   const log = [];
   const clients = new Set();
@@ -99,6 +120,7 @@ function startServer({ password = 'secret', env = {}, keyUsers = {}, sftpRoot = 
     let keyUser = false;
     client.on('close', () => clients.delete(client));
     client.on('authentication', (ctx) => {
+      if (sshdRoot) return sshdAuth(ctx, { sshdRoot, password, keysBrokenWhenKeysOnly });
       const k = allowed[ctx.username];
       if (k && ctx.method === 'publickey' && ctx.key.algo === k.type && ctx.key.data.equals(k.getPublicSSH())) {
         if (ctx.signature && k.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true) return ctx.reject(['publickey']);

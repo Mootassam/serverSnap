@@ -133,16 +133,18 @@ chmod 755 ${rp(BIN)}.new && mv ${rp(BIN)}.new ${rp(BIN)}
 printf '%s\\n' 'SHELL=/bin/bash' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' '* * * * * root ${BIN} >/dev/null 2>&1' > ${rp(CRON)}
 chmod 644 ${rp(CRON)}
 touch ${rp(LOG)}
+rm -f ${rp(STATE + '/off-by-hand')}
 echo "$(date '+%Y-%m-%d %H:%M:%S') ON watchdog switched on by ServerSnap" >> ${rp(LOG)}
 echo installed`;
 }
 
 function removeScript() {
-  return `rm -f ${rp(CRON)} ${rp(BIN)}; echo "$(date '+%Y-%m-%d %H:%M:%S') OFF watchdog switched off by ServerSnap" >> ${rp(LOG)} 2>/dev/null; echo removed`;
+  return `rm -f ${rp(CRON)} ${rp(BIN)}; mkdir -p ${rp(STATE)} && touch ${rp(STATE + '/off-by-hand')}; echo "$(date '+%Y-%m-%d %H:%M:%S') OFF watchdog switched off by ServerSnap" >> ${rp(LOG)} 2>/dev/null; echo removed`;
 }
 
 function statusScript() {
   return `if [ -f ${rp(CRON)} ] && [ -x ${rp(BIN)} ]; then echo "@@ON 1"; else echo "@@ON 0"; fi
+[ -f ${rp(STATE + '/off-by-hand')} ] && echo "@@OFFBYHAND 1"
 echo "@@CONFIG"
 grep -E '^(PROJECTS|SITES|CHECK_[A-Z]+)=' ${rp(BIN)} 2>/dev/null
 echo "@@LOG"
@@ -152,11 +154,12 @@ true`;
 
 // -> { on, config: { projects, sites, nginx, disk, containers }, events: [{ at, kind, text }] } (newest first)
 function parseStatus(text) {
-  const out = { on: false, config: null, events: [] };
+  const out = { on: false, offByHand: false, config: null, events: [] };
   let sec = null;
   const raw = {};
   for (const line of String(text).replace(/\r/g, '').split('\n')) {
     if (line.startsWith('@@ON ')) { out.on = line.trim().endsWith('1'); continue; }
+    if (line.startsWith('@@OFFBYHAND')) { out.offByHand = true; continue; }
     if (line.startsWith('@@')) { sec = line.slice(2).trim(); continue; }
     if (sec === 'CONFIG') {
       const m = /^([A-Z_]+)='?(.*?)'?$/.exec(line.trim());
@@ -177,4 +180,13 @@ function parseStatus(text) {
   return out;
 }
 
-module.exports = { watchdogScript, installScript, removeScript, statusScript, parseStatus, normalize, BIN, CRON, LOG };
+// What a deploy switches on when Auto-repair was never set up: every project, nginx, the disk,
+// and the websites just deployed (a container website gets its container restarted when it answers 502).
+function deployDefaults(sites) {
+  return {
+    projects: [], containers: true, nginx: true, disk: true,
+    sites: (sites || []).filter((s) => s.domain).map((s) => ({ url: `${s.ssl === false ? 'http' : 'https'}://${s.domain}/`, port: s.kind === 'proxy' ? Number(s.port) || 0 : 0 })),
+  };
+}
+
+module.exports = { deployDefaults, watchdogScript, installScript, removeScript, statusScript, parseStatus, normalize, BIN, CRON, LOG };
