@@ -231,7 +231,20 @@ test('validate: a "site" needs a backend port', () => {
 const FAKES = {
   nginx: `#!/bin/sh
 echo "nginx $*" >> "$SNAP_ROOT/calls.log"
-case "$1" in -t) if [ -n "$FAKE_NGINX_FAIL" ]; then echo "nginx: [emerg] unexpected"; exit 1; fi; echo "nginx: configuration file test is successful";; esac
+[ "$1" = "-t" ] || exit 0
+N="$SNAP_ROOT/etc/nginx"
+# FAKE_NGINX_FAIL=1: always fails. FAKE_NGINX_FAIL=<name>: fails while sites-enabled/<name> exists.
+if [ "$FAKE_NGINX_FAIL" = 1 ]; then echo "nginx: [emerg] unexpected"; exit 1; fi
+if [ -n "$FAKE_NGINX_FAIL" ] && [ -e "$N/sites-enabled/$FAKE_NGINX_FAIL" ]; then
+  echo "nginx: [emerg] 123#123: unexpected end of file, expecting ; or } in /etc/nginx/sites-enabled/$FAKE_NGINX_FAIL:3"; exit 1
+fi
+# like real nginx: $fwd_proto must be defined in a file nginx really loads
+files="$N/nginx.conf $(ls "$N"/sites-enabled/* 2>/dev/null)"
+grep -qs 'include /etc/nginx/conf.d/' "$N/nginx.conf" && files="$files $(ls "$N"/conf.d/*.conf 2>/dev/null)"
+if cat $files 2>/dev/null | grep -q '[$]fwd_proto' && ! cat $files 2>/dev/null | grep -Eq '^[[:space:]]*map .*[$]fwd_proto'; then
+  echo 'nginx: [emerg] 123#123: unknown "fwd_proto" variable'; exit 1
+fi
+echo "nginx: configuration file test is successful"
 exit 0
 `,
   certbot: `#!/bin/sh
@@ -330,6 +343,48 @@ test('site script: fresh trading website with www, live prices and HTTPS', { ski
   assert.match(m.root, /var\/www\/milan\.com\/html$/);
 });
 
+test('self-repair: hand-made server without conf.d and an unloaded $fwd_proto leftover', { skip: !SH }, async () => {
+  const root = scratch();
+  // nginx.conf set up by hand: no conf.d include
+  fs.writeFileSync(path.join(root, 'etc/nginx/nginx.conf'), 'http {\n  include /etc/nginx/sites-enabled/*;\n}\n');
+  // the map text exists, but only in a file nginx never loads (used to fool the old check)
+  fs.writeFileSync(path.join(root, 'etc/nginx/sites-available/old-site'), 'map $http_x_forwarded_proto $fwd_proto {\n  default https;\n}\n');
+  const webRoot = 'var/www/milan.com/html';
+  stage(root, webRoot, 'v1');
+  const r = await runOn(root, deploy.siteScript(CFG, SITE, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S1' }));
+  assert.equal(r.fail, '', r.stdout + r.stderr);
+  assert.match(read(root, 'etc/nginx/sites-enabled/00-serversnap-fwd_proto'), /map \$http_x_forwarded_proto \$fwd_proto/);
+  assert.match(read(root, 'etc/nginx/sites-enabled/00-serversnap-tuning'), /server_names_hash_bucket_size 128;/);
+  assert.ok(!exists(root, 'etc/nginx/conf.d/fwd_proto.conf'), 'not written where nginx would not read it');
+  assert.equal(read(root, `${webRoot}/index.html`), 'v1');
+});
+
+test('self-repair: a server already broken by a missing $fwd_proto is fixed before deploying', { skip: !SH }, async () => {
+  const root = scratch();
+  // an earlier half-finished deploy: a site uses $fwd_proto, nothing defines it
+  fs.writeFileSync(path.join(root, 'etc/nginx/sites-enabled/other.com'), 'server {\n  server_name other.com;\n  location / { proxy_set_header X-Forwarded-Proto $fwd_proto; }\n}\n');
+  const webRoot = 'var/www/milan.com/html';
+  stage(root, webRoot, 'v1');
+  const r = await runOn(root, deploy.siteScript(CFG, { ...SITE, kind: 'normal' }, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S1' }));
+  assert.equal(r.fail, '', r.stdout + r.stderr);
+  assert.match(r.stdout, /Auto-fix: added the missing \$fwd_proto definition/);
+  assert.ok(exists(root, 'etc/nginx/conf.d/fwd_proto.conf'));
+  assert.equal(read(root, `${webRoot}/index.html`), 'v1');
+});
+
+test('self-repair: a broken hand-made file is named, and nothing is changed', { skip: !SH }, async () => {
+  const root = scratch();
+  fs.writeFileSync(path.join(root, 'etc/nginx/sites-enabled/broken.com'), 'server {\n  server_name broken.com;\n  root /x\n');
+  const webRoot = 'var/www/milan.com/html';
+  stage(root, webRoot, 'v1');
+  const r = await runOn(root, deploy.siteScript(CFG, SITE, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S1' }), { FAKE_NGINX_FAIL: 'broken.com' });
+  assert.match(r.fail, /already broken before this deploy, so nothing was changed/);
+  assert.match(r.fail, /sites-enabled\/broken\.com, line 3/);
+  assert.match(r.fail, /not made by ServerSnap/);
+  assert.ok(!exists(root, 'etc/nginx/sites-enabled/milan.com'));
+  assert.ok(exists(root, `${webRoot}.new/index.html`), 'the new website was not moved in');
+});
+
 test('site script: switching an existing hand-made site off and back on failure', { skip: !SH }, async () => {
   const root = scratch();
   // an old hand-made file serving the domain (the "already hosted" case)
@@ -350,8 +405,9 @@ test('site script: switching an existing hand-made site off and back on failure'
 
   // nginx -t fails -> also put back
   stage(root, webRoot, 'broken');
-  const bad2 = await runOn(root, deploy.siteScript(CFG, { ...SITE, kind: 'normal' }, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S2' }), { FAKE_NGINX_FAIL: '1' });
+  const bad2 = await runOn(root, deploy.siteScript(CFG, { ...SITE, kind: 'normal' }, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S2' }), { FAKE_NGINX_FAIL: 'milan.com' });
   assert.match(bad2.fail, /nginx did not accept/);
+  assert.match(bad2.fail, /sites-enabled\/milan\.com, line 3/);
   assert.equal(read(root, 'etc/nginx/sites-enabled/milan-old'), old);
   assert.equal(read(root, `${webRoot}/index.html`), 'live');
 
@@ -445,4 +501,105 @@ test('full deploy over SSH: upload, docker, two websites, redeploy and rollback'
   } finally {
     srv.close();
   }
+});
+
+test('deploy carries on when the connection drops in the middle of the upload', { skip: !SH, timeout: 240000 }, async () => {
+  const { startServer } = require('./harness');
+  const { Remote } = require('../src/ssh');
+  const { runDeploy } = require('../src/deploy-job');
+  const root = scratch();
+  const proj = makeProject();
+  const cfg = deploy.detect(proj).config;
+  for (const s of cfg.sites) Object.assign(s, { enabled: false, skipDnsCheck: true });
+  Object.assign(cfg.sites.find((s) => s.id === 'graborders'), { enabled: true, domain: 'milan.com', kind: 'normal', build: 'dist', ws: false });
+  cfg.remoteDir = '/srv/milan';
+  deploy.save(proj, cfg);
+
+  const srv = await startServer({ env: { SNAP_ROOT: posix(root), PATH: `${path.join(root, 'bin')};${path.dirname(SH)};${process.env.PATH}` } });
+  let connects = 0;
+  let drops = 0;
+  const connect = async () => {
+    connects++;
+    const r = new Remote({ host: '127.0.0.1', port: srv.port, username: 'u', password: srv.password });
+    await r.connect();
+    r.priv = 'root';
+    if (connects === 1) {
+      // the first connection dies as soon as files are sent (like the "Keepalive timeout" on a slow line)
+      r.upload = async () => { drops++; r.close(); throw Object.assign(new Error('Connection to the server was lost: Keepalive timeout'), { code: 'CONNECTION_LOST' }); };
+    }
+    return r;
+  };
+  const events = [];
+  try {
+    const res = await runDeploy({ server: { host: '127.0.0.1' }, folder: proj, mode: 'all', connect, onEvent: (e) => events.push(e) });
+    const logText = events.filter((e) => e.type === 'log').map((e) => e.msg).join('\n');
+    assert.equal(res.status, 'ok', `${JSON.stringify(res)}\n${logText}`);
+    assert.equal(drops, 1);
+    assert.equal(connects, 2, 'reconnected once');
+    assert.match(logText, /connection dropped while sending files\. Reconnecting/);
+    assert.ok(exists(root, 'srv/milan/docker-compose.yml'), 'the project arrived after reconnecting');
+    assert.equal(read(root, 'var/www/milan.com/html/index.html'), '<html>built</html>');
+  } finally {
+    srv.close();
+  }
+});
+
+test('wrong nginx type: a website using TradingView paths is switched to Trading before deploy', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snapkind-'));
+  const site = (name, code) => {
+    fs.mkdirSync(path.join(dir, name, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, name, 'package.json'), '{"name":"x"}');
+    fs.writeFileSync(path.join(dir, name, 'src', 'api.js'), code);
+  };
+  site('pc', "fetch('/api/tvscan/global/scan', { method: 'POST' });\nnew WebSocket(`wss://ws.${host}/ws/socket.io/websocket`);\n");
+  site('shop', "fetch('/api/products');\n");
+  site('plain', "fetch('/tv-static/tv.js');\n");
+  // build output must not count (only the website's own code)
+  fs.mkdirSync(path.join(dir, 'shop', 'node_modules', 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'shop', 'node_modules', 'lib', 'x.js'), "'/api/tvscan/'");
+  const base = { enabled: true, www: false, build: 'dist', root: null, ssl: true, socket: false, apk: false, ws: false, skipDnsCheck: false };
+  deploy.save(dir, {
+    project: 'kindtest', remoteDir: '/root/kindtest', docker: false, sites: [
+      { ...base, id: 'pc', folder: 'pc', domain: 'pc.example.com', kind: 'site', backendPort: 8083 },
+      { ...base, id: 'shop', folder: 'shop', domain: 'shop.example.com', kind: 'site', backendPort: 8083 },
+      { ...base, id: 'plain', folder: 'plain', domain: 'plain.example.com', kind: 'normal', backendPort: null },
+    ],
+  });
+
+  const mm = deploy.detect(dir).tradingMismatch;
+  assert.deepEqual(mm.map((m) => m.id), ['pc', 'plain']);
+  assert.deepEqual(mm[0].found, ['/api/tvscan/ (live quotes)', 'ws. live prices WebSocket']);
+  assert.equal(mm[0].canFix, true);
+  assert.equal(mm[1].canFix, false, 'no API port: cannot become trading by itself');
+
+  const r = deploy.fixTradingKinds(dir);
+  assert.deepEqual(r.fixed.map((m) => m.id), ['pc']);
+  assert.deepEqual(r.cannot.map((m) => m.id), ['plain']);
+  const cfg = deploy.load(dir);
+  const pc = cfg.sites.find((s) => s.id === 'pc');
+  assert.equal(pc.kind, 'trading');
+  assert.equal(pc.ws, true);
+  assert.equal(cfg.sites.find((s) => s.id === 'shop').kind, 'site', 'a normal API site is left alone');
+  assert.deepEqual(deploy.detect(dir).tradingMismatch.map((m) => m.id), ['plain']);
+  assert.deepEqual(deploy.fixTradingKinds(dir).fixed, [], 'nothing left to switch');
+});
+
+test('nginx tile: status shows config errors, and restart refuses while a file is broken', { skip: !SH }, async () => {
+  const root = scratch();
+  const ok = deploy.parseKv((await runOn(root, deploy.nginxStatusScript())).stdout);
+  assert.equal(ok.installed, '1');
+  assert.equal(ok.test, 'ok');
+
+  fs.writeFileSync(path.join(root, 'etc/nginx/sites-enabled/broken.com'), 'server {\n');
+  const bad = deploy.parseKv((await runOn(root, deploy.nginxStatusScript(), { FAKE_NGINX_FAIL: 'broken.com' })).stdout);
+  assert.equal(bad.test, 'fail');
+  assert.match(bad.why, /unexpected end of file/);
+
+  const before = read(root, 'calls.log');
+  const r = deploy.parseKv((await runOn(root, deploy.nginxRestartScript(), { FAKE_NGINX_FAIL: 'broken.com' })).stdout);
+  assert.equal(r.ok, '0');
+  assert.equal(r.refused, '1');
+  assert.match(r.why, /unexpected end of file/);
+  const after = read(root, 'calls.log').slice(before.length);
+  assert.doesNotMatch(after, /nginx -s stop|systemctl restart/, 'nothing was stopped');
 });

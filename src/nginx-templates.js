@@ -15,6 +15,12 @@ const TRADING = HEADER + `server {
 
     client_max_body_size 100M;
 
+    # TradingView hosts are looked up per request (proxy_pass with a variable), not at
+    # startup. A fixed hostname makes nginx refuse to start if DNS is down for even a
+    # second, e.g. when an Ubuntu update restarts systemd-resolved together with nginx.
+    resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;
+    resolver_timeout 5s;
+
     # APK download
     location ~* \\.apk$ {
         add_header Content-Type application/vnd.android.package-archive;
@@ -35,7 +41,9 @@ const TRADING = HEADER + `server {
 
     # TradingView static files
     location ^~ /tv-static/ {
-        proxy_pass https://s3.tradingview.com/;
+        set $tv_s3 s3.tradingview.com;
+        rewrite ^/tv-static/(.*)$ /$1 break;
+        proxy_pass https://$tv_s3;
         proxy_ssl_server_name on;
         proxy_set_header Host s3.tradingview.com;
         add_header Access-Control-Allow-Origin "*";
@@ -45,7 +53,9 @@ const TRADING = HEADER + `server {
 
     # TradingView screener API
     location ^~ /api/tv/ {
-        proxy_pass https://screener-facade.tradingview.com/;
+        set $tv_screener screener-facade.tradingview.com;
+        rewrite ^/api/tv/(.*)$ /$1 break;
+        proxy_pass https://$tv_screener;
         proxy_ssl_server_name on;
         proxy_set_header Host screener-facade.tradingview.com;
         proxy_set_header Origin "https://www.tradingview.com";
@@ -56,7 +66,9 @@ const TRADING = HEADER + `server {
 
     # TradingView scanner (live quotes fallback)
     location ^~ /api/tvscan/ {
-        proxy_pass https://scanner.tradingview.com/;
+        set $tv_scanner scanner.tradingview.com;
+        rewrite ^/api/tvscan/(.*)$ /$1 break;
+        proxy_pass https://$tv_scanner;
         proxy_ssl_server_name on;
         proxy_set_header Host scanner.tradingview.com;
         proxy_set_header Origin "https://www.tradingview.com";
@@ -68,7 +80,9 @@ const TRADING = HEADER + `server {
 
     # TradingView WebSocket (used when the site is reached directly, without a proxy)
     location ^~ /ws/ {
-        proxy_pass https://widgetdata.tradingview.com/;
+        set $tv_widgetdata widgetdata.tradingview.com;
+        rewrite ^/ws/(.*)$ /$1 break;
+        proxy_pass https://$tv_widgetdata;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -130,8 +144,14 @@ const TRADING_WS = HEADER + `server {
     listen 80;
     server_name __WS__;
 
+    # Looked up per request, not at startup (see the trading site file).
+    resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;
+    resolver_timeout 5s;
+
     location ^~ /ws/ {
-        proxy_pass https://widgetdata.tradingview.com/;
+        set $tv_widgetdata widgetdata.tradingview.com;
+        rewrite ^/ws/(.*)$ /$1 break;
+        proxy_pass https://$tv_widgetdata;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";

@@ -93,7 +93,9 @@ class Remote {
         username: s.username,
         readyTimeout: 25000,
         keepaliveInterval: 15000,
-        keepaliveCountMax: 4,
+        // 10 x 15 s: a big upload on a slow line delays the server's keepalive replies behind the data;
+        // 4 (one minute) dropped healthy connections in the middle of deploys
+        keepaliveCountMax: 10,
         hostVerifier: (key) => {
           const fp = fingerprint(key);
           this.hostKey = fp;

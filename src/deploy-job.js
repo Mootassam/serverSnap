@@ -11,6 +11,18 @@ const sync = require('./deploy-sync');
 const dataLoad = require('./deploy-data');
 
 const LONG = 60 * 60 * 1000;
+const SEND_TRIES = 3;
+
+const isLost = (err) => err && (err.code === 'CONNECTION_LOST' || /ECONNRESET|EPIPE|ETIMEDOUT|No response|keepalive|Not connected/i.test(err.message || ''));
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) return reject(Object.assign(new Error('Stopped.'), { code: 'ABORTED' }));
+    const t = setTimeout(() => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(t); reject(Object.assign(new Error('Stopped.'), { code: 'ABORTED' })); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function stampNow() {
   const d = new Date();
@@ -49,6 +61,13 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
     if (label) labels[id] = label;
     onEvent({ type: 'item', item: { id, label: labels[id] || id, status, detail: detail || '' } });
   };
+  // A website whose code uses TradingView paths needs the Trading nginx file: switch it before anything else.
+  let kinds = { fixed: [], cannot: [] };
+  try { kinds = deploy.fixTradingKinds(folder); } catch (_) { /* invalid snap.json: validate() below explains it */ }
+  for (const m of kinds.fixed) {
+    say(`${m.folder}: its code uses ${m.found.join(', ')}, which only the Trading nginx file serves. ` +
+      `Switched it from "${KINDS[m.kind] ? KINDS[m.kind].label : m.kind}" to "Trading" with live prices (saved in snap.json).`, 'warn');
+  }
   const cfg = deploy.load(folder);
   const errs = deploy.validate(cfg);
   if (errs.length) throw new Error(errs.join(' '));
@@ -56,6 +75,11 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
   const problems = [];
   const urls = [];
   let failed = 0;
+  for (const m of kinds.cannot) {
+    const msg = `${m.folder}: its code uses ${m.found.join(', ')}, but its nginx type is "${KINDS[m.kind] ? KINDS[m.kind].label : m.kind}" and no API port is set. ` +
+      'Those parts will answer 404. Open Edit, set the API port and choose "Trading".';
+    problems.push(msg); say(msg, 'warn');
+  }
   const doDocker = mode !== 'sites' && cfg.docker;
   const sites = mode === 'docker' ? [] : cfg.sites.filter((s) => s.enabled && (!siteIds || siteIds.includes(s.id)));
   if (!doDocker && !sites.length) throw new Error(mode === 'docker' ? 'This project does not use Docker (see Edit).' : 'No website is switched on for this project (see Edit).');
@@ -107,7 +131,24 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
   }
 
   step('connect', 'Connect to the server', 'running');
-  const remote = await connect();
+  let remote = await connect();
+  // Sending files survives a dropped connection: reconnect and send again. The upload only sends what
+  // the server does not have yet, and nothing goes live until the files are all there.
+  const sendWithRetry = async (label, fn) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn(remote);
+      } catch (err) {
+        if (err.code === 'ABORTED' || !isLost(err) || attempt >= SEND_TRIES) throw err;
+        const wait = attempt * 10;
+        say(`${label}: the connection dropped while sending files. Reconnecting in ${wait}s and carrying on ` +
+          `(files already on the server are not sent again; try ${attempt + 1} of ${SEND_TRIES}).`, 'warn');
+        try { remote.close(); } catch (_) { /* already closed */ }
+        await sleep(wait * 1000, signal);
+        remote = await connect();
+      }
+    }
+  };
   try {
     if (remote.priv === 'none') throw new Error('Deploying needs root (or sudo) on the server.');
     const insp = deploy.parseInspect(await remote.run(deploy.inspectScript(), { root: true, timeoutMs: 60000 }));
@@ -141,7 +182,8 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
         if (!info.wwwOk) say(`www.${site.domain} does not point to the server: the HTTPS certificate is made for ${site.domain} only.`, 'warn');
       }
       if (info.ws && !(await local.dnsCheck(info.ws, server.host)).ok) {
-        say(`${info.ws} (live prices) does not point to the server, so it is skipped. Add an A record ${info.ws} → ${server.host} and deploy again.`, 'warn');
+        const msg = `${info.ws} (live prices) does not point to the server, so it is skipped and live prices will not connect. Add an A record ${info.ws} → ${server.host} and deploy again.`;
+        problems.push(msg); say(msg, 'warn');
         info.ws = '';
       }
     }
@@ -162,10 +204,10 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
       const skip = cfg.sites.filter((s) => s.enabled && s.kind !== 'proxy' && !(compose.services || []).some((x) => x.build && x.build.replace(/^\.\//, '').replace(/\/$/, '') === s.folder)).map((s) => `./${s.folder}`);
       for (const p of prebuilt) await remote.run(deploy.clearBuildScript(cfg, p), { root: true, timeoutMs: 60000, signal });
       step('upload', full ? 'Upload the project (every file)' : 'Upload the project (only what changed)', 'running');
-      const up = await sync.syncDir(remote, folder, cfg.remoteDir, {
+      const up = await sendWithRetry('Project upload', (rem) => sync.syncDir(rem, folder, cfg.remoteDir, {
         exclude: [...(cfg.exclude || deploy.DEFAULT_EXCLUDE), ...skip], full, say, signal, name: cfg.project,
         onBytes: (b, total) => step('upload', null, 'running', `${Math.round((b / total) * 100)}%`),
-      });
+      }));
       step('upload', null, 'ok', up.sent ? `${up.sent} file${up.sent === 1 ? '' : 's'} · ${(up.bytes / 1048576).toFixed(1)} MB` : 'nothing changed');
       if (data) await dataLoad.loadData(remote, cfg, compose, data, { say, step, signal, stamp });
       if (cleanup) await remote.exec(sync.keepPreviousScript(cfg.project), { root: true, timeoutMs: 60000, signal });
@@ -208,10 +250,10 @@ async function runDeploy({ server, folder, mode = 'all', siteIds = null, connect
           else if (info.root) say(`${site.domain}: keeping its website folder ${root}`);
           // next to the live folder, starting from a copy of it; the server script swaps it in
           step(`${sid}:upload`, L(full ? 'upload the website (every file)' : 'upload the website (only what changed)'), 'running');
-          const up = await sync.syncDir(remote, dists[site.id], root + '.new', {
+          const up = await sendWithRetry(`${site.domain} upload`, (rem) => sync.syncDir(rem, dists[site.id], root + '.new', {
             mirror: true, liveDir: root, full, say, signal, name: site.id,
             onBytes: (b, total) => step(`${sid}:upload`, null, 'running', `${Math.round((b / total) * 100)}%`),
-          });
+          }));
           step(`${sid}:upload`, null, 'ok', up.sent || up.removed ? `${up.sent} new or changed, ${up.removed} removed · ${(up.bytes / 1048576).toFixed(1)} MB` : 'nothing changed');
         }
         // nginx + HTTPS + check (puts everything back by itself on failure)

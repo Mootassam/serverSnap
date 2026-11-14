@@ -486,7 +486,7 @@ function deployCard(serverId, link) {
   if (!fs.existsSync(link.folder)) return { folder: link.folder, missing: true };
   try {
     const d = deploy.detect(link.folder);
-    return { folder: link.folder, saved: d.saved, config: d.config, exposed: d.exposed, last: link.last || null };
+    return { folder: link.folder, saved: d.saved, config: d.config, exposed: d.exposed, tradingMismatch: d.tradingMismatch, last: link.last || null };
   } catch (err) {
     return { folder: link.folder, error: err.message };
   }
@@ -1251,6 +1251,8 @@ function registerIpc() {
   });
   handle('deploy:rollback', (id, folder, siteId) => rollbackJob(id, folder, siteId));
   handle('deploy:sites', (id) => withLive(id, async (r) => deploy.parseSites(await r.run(deploy.sitesListScript(), { root: true, timeoutMs: 60000 }))));
+  handle('nginx:status', (id) => withLive(id, async (r) => deploy.parseKv(await r.run(deploy.nginxStatusScript(), { root: true, timeoutMs: 30000 }))));
+  handle('nginx:restart', (id) => withLive(id, async (r) => deploy.parseKv(await r.run(deploy.nginxRestartScript(), { root: true, timeoutMs: 60000 }))));
   handle('deploy:openFolder', (folder) => shell.openPath(folder));
   handle('deploy:openUrl', (url) => { if (/^https?:\/\/[a-z0-9.-]+\/?$/i.test(url)) shell.openExternal(url); return true; });
   // Security, Site Doctor, new client from a template (admin only)

@@ -176,6 +176,7 @@ function detect(folder) {
     suggestion,
     compose: compose ? { file: compose.file, services: compose.services } : null,
     exposed: compose ? exposedDatabases(compose) : [],
+    tradingMismatch: saved ? tradingMismatches(folder, normalize(saved, suggestion)) : [],
     folders: sites,
   };
 }
@@ -231,6 +232,65 @@ function load(folder) {
   const cfg = readJson(path.join(folder, CONFIG_FILE));
   if (!cfg) throw new Error(`No ${CONFIG_FILE} in ${folder}. Open "Edit" to set the project up.`);
   return cfg;
+}
+
+// ---------- wrong nginx type: a website that needs the Trading file ----------
+// Paths only the Trading nginx file serves. A website whose code calls them, deployed with another
+// type, loads fine but its live prices and charts answer 404 / never connect.
+const TRADING_SIGNS = [
+  // matched loosely: code often builds the URL from pieces (`${API}/tvscan/…`, '/api/tv' in vite.config)
+  { re: /\btvscan\b/, label: '/api/tvscan/ (live quotes)' },
+  { re: /\btv-static\b/, label: '/tv-static/ (TradingView charts)' },
+  { re: /['"`]\/api\/tv(?:['"`/]|\$\{)/, label: '/api/tv/ (screener)' },
+  { re: /\/ws\/socket\.io|\/wsr\/|widgetdata[\w.-]*\.tradingview\.com/, label: 'ws. live prices WebSocket' },
+];
+const CODE_FILE = /\.(js|jsx|mjs|cjs|ts|tsx|vue|svelte|html)$/i;
+const SKIP_DIRS = new Set(['node_modules', 'build', 'dist', 'coverage', 'android', 'ios']);
+
+// The Trading paths a website folder's own code uses ([] = none).
+function tradingSigns(siteDir) {
+  const found = new Set();
+  let files = 0;
+  const walk = (dir, depth) => {
+    if (depth > 8 || files > 4000 || found.size === TRADING_SIGNS.length) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith('.')) walk(p, depth + 1);
+      } else if (CODE_FILE.test(e.name) || /^\.env/.test(e.name)) {
+        files++;
+        let text;
+        try { if (fs.statSync(p).size > 2e6) continue; text = fs.readFileSync(p, 'utf8'); } catch (_) { continue; }
+        for (const s of TRADING_SIGNS) if (s.re.test(text)) found.add(s.label);
+      }
+    }
+  };
+  walk(siteDir, 0);
+  return TRADING_SIGNS.map((s) => s.label).filter((l) => found.has(l));
+}
+
+// Switched-on websites that use Trading paths but have another nginx type.
+// canFix: an API port is known, so the type can simply become "trading".
+function tradingMismatches(folder, cfg) {
+  return (cfg.sites || [])
+    .filter((s) => s.enabled && s.kind !== 'trading' && s.kind !== 'proxy')
+    .map((s) => ({ id: s.id, folder: s.folder, domain: s.domain, kind: s.kind, canFix: isPort(s.backendPort), found: tradingSigns(path.join(folder, s.folder)) }))
+    .filter((m) => m.found.length);
+}
+
+// Before a deploy: switch those websites to "trading" (with live prices) in snap.json.
+// Returns { fixed: [...], cannot: [...] } (mismatches as above).
+function fixTradingKinds(folder) {
+  const cfg = load(folder);
+  const all = tradingMismatches(folder, cfg);
+  const fixed = all.filter((m) => m.canFix);
+  if (fixed.length) {
+    for (const s of cfg.sites) if (fixed.some((m) => m.id === s.id)) { s.kind = 'trading'; s.ws = true; }
+    save(folder, cfg);
+  }
+  return { fixed, cannot: all.filter((m) => !m.canFix) };
 }
 
 // ---------- server scripts ----------
@@ -357,6 +417,42 @@ done
 `;
 }
 
+// ---------- nginx service: status and a safe restart ----------
+// First line of an "nginx -t" error, without the date/pid prefix.
+const NGX_WHY = `grep -m1 -E '\\[(emerg|error|crit)\\]' | sed -E 's/.*\\[(emerg|error|crit)\\] [0-9#]+: //'`;
+
+function nginxStatusScript() {
+  return `command -v nginx >/dev/null 2>&1 || { echo installed=0; exit 0; }
+echo installed=1
+echo "version=$(nginx -v 2>&1 | sed 's/.*nginx\\///')"
+if command -v systemctl >/dev/null 2>&1; then
+  echo "active=$(systemctl is-active nginx 2>/dev/null)"
+  echo "since=$(systemctl show nginx -p ActiveEnterTimestamp --value 2>/dev/null)"
+  echo "autorestart=$(systemctl show nginx -p Restart --value 2>/dev/null)"
+else
+  pgrep -x nginx >/dev/null 2>&1 && echo active=active || echo active=inactive
+fi
+t=$(nginx -t 2>&1) && echo test=ok || { echo test=fail; echo "why=$(printf '%s\\n' "$t" | ${NGX_WHY})"; }
+`;
+}
+
+// Restarts nginx only when its files pass "nginx -t": a restart with a broken file would stop every site.
+function nginxRestartScript() {
+  return `command -v nginx >/dev/null 2>&1 || { echo ok=0; echo "why=nginx is not installed on this server."; exit 0; }
+t=$(nginx -t 2>&1) || { echo ok=0; echo refused=1; echo "why=$(printf '%s\\n' "$t" | ${NGX_WHY})"; exit 0; }
+if command -v systemctl >/dev/null 2>&1 && systemctl cat nginx >/dev/null 2>&1; then
+  systemctl restart nginx 2>/dev/null
+  sleep 1
+  st=$(systemctl is-active nginx 2>/dev/null)
+else
+  nginx -s stop 2>/dev/null; sleep 1; nginx 2>/dev/null
+  pgrep -x nginx >/dev/null 2>&1 && st=active || st=inactive
+fi
+echo "active=$st"
+if [ "$st" = active ]; then echo ok=1; else echo ok=0; echo "why=$(journalctl -u nginx -n 20 --no-pager -o cat 2>/dev/null | ${NGX_WHY})"; fi
+`;
+}
+
 function parseKv(text) {
   const out = {};
   for (const line of String(text).split('\n')) { const i = line.indexOf('='); if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
@@ -417,6 +513,82 @@ restore() {
   nginx -t >/dev/null 2>&1 && reload_nginx
 }
 
+# --- self-repair: look only at files nginx really loads, and fix the usual "nginx -t" errors ---
+NGX="$R/etc/nginx"
+# Small http-level files go where nginx really reads them: conf.d when nginx.conf includes it,
+# otherwise sites-enabled (always loaded, checked above). Hand-made servers often lack conf.d.
+if grep -Eqs '^[[:space:]]*include[[:space:]]+[^;#]*conf\\.d/\\*\\.conf' "$NGX/nginx.conf"; then
+  CONFD=1; FWD_FILE="$NGX/conf.d/fwd_proto.conf"; TUNE_FILE="$NGX/conf.d/serversnap-tuning.conf"
+else
+  CONFD=0; FWD_FILE="$ENABLED/00-serversnap-fwd_proto"; TUNE_FILE="$ENABLED/00-serversnap-tuning"
+fi
+# loaded files only: not backups, *.bak or leftovers in sites-available
+loaded_files() {
+  echo "$NGX/nginx.conf"
+  for f in "$ENABLED"/*; do [ -e "$f" ] && echo "$f"; done
+  if [ "$CONFD" = 1 ]; then for f in "$NGX"/conf.d/*.conf; do [ -e "$f" ] && echo "$f"; done; fi
+}
+loaded_has() { loaded_files | while read -r f; do grep -Eqs -- "$1" "$f" && echo y && break; done | grep -q y; }
+FWD_RE='^[[:space:]]*map[[:space:]]+[$]http_x_forwarded_proto[[:space:]]+[$]fwd_proto'
+HASH_RE='^[[:space:]]*server_names_hash_bucket_size[[:space:]]'
+add_fwd_proto() {
+  loaded_has "$FWD_RE" && return 1
+  mkdir -p "$(dirname "$FWD_FILE")"
+  echo ${q(b64(FWD_PROTO))} | base64 -d > "$FWD_FILE"
+}
+raise_hash() {
+  if loaded_has "$HASH_RE"; then
+    # already set (too small): raise it where it is set in nginx.conf
+    grep -Eqs "$HASH_RE" "$NGX/nginx.conf" || return 1
+    grep -Eqs '^[[:space:]]*server_names_hash_bucket_size[[:space:]]+(128|256|512)[[:space:]]*;' "$NGX/nginx.conf" && return 1
+    cp "$NGX/nginx.conf" "$BK/nginx.conf.$STAMP"
+    sed -i -E 's/^([[:space:]]*server_names_hash_bucket_size[[:space:]]+)[0-9]+/\\1128/' "$NGX/nginx.conf"
+  else
+    mkdir -p "$(dirname "$TUNE_FILE")"
+    echo ${q(b64(TUNING))} | base64 -d > "$TUNE_FILE"
+  fi
+}
+DNS_RETRIED=0
+repair_nginx() {   # $1 = what nginx -t said. 0 = something was fixed, test again
+  case "$1" in
+    *'unknown "fwd_proto" variable'*)
+      add_fwd_proto && echo ">>> Auto-fix: added the missing \\$fwd_proto definition ($FWD_FILE)" && return 0;;
+    *'could not build server_names_hash'*)
+      raise_hash && echo ">>> Auto-fix: made room for long domain names (server_names_hash_bucket_size 128)" && return 0;;
+    *'host not found in upstream'*)
+      [ "$DNS_RETRIED" = 1 ] && return 1
+      DNS_RETRIED=1; echo ">>> The server's DNS did not answer: trying again in 5 seconds"; sleep 5; return 0;;
+  esac
+  return 1
+}
+NGX_OUT=""
+nginx_ok() {   # nginx -t with up to 3 automatic fixes
+  tries=0
+  while :; do
+    NGX_OUT=$(nginx -t 2>&1) && return 0
+    echo "$NGX_OUT"
+    tries=$((tries + 1))
+    [ "$tries" -le 3 ] && repair_nginx "$NGX_OUT" || return 1
+  done
+}
+# One plain sentence about the last nginx error: what it said, and in which file.
+nginx_why() {
+  msg=$(printf '%s\\n' "$NGX_OUT" | grep -m1 -E '\\[emerg\\]|\\[error\\]' | sed -E 's/.*\\[(emerg|error)\\] [0-9#]+: //; s/ in \\/[^ ]+:[0-9]+$//')
+  loc=$(printf '%s\\n' "$NGX_OUT" | grep -m1 -oE ' in /[^ ]+:[0-9]+$' | sed 's/^ in //')
+  [ -n "$msg" ] || return 0
+  printf 'nginx says: %s' "$msg"
+  if [ -n "$loc" ]; then
+    file=\${loc%:*}; line=\${loc##*:}
+    printf ' (%s, line %s)' "$file" "$line"
+    head -n 3 "$R$file" 2>/dev/null | grep -q 'Made by ServerSnap' || printf '. That file was not made by ServerSnap: fix or remove it by hand, then deploy again.'
+  fi
+}
+
+# --- the server must be healthy before we touch it (with the same automatic fixes) ---
+if ! nginx_ok; then
+  fail "nginx was already broken before this deploy, so nothing was changed. $(nginx_why)"
+fi
+
 step nginx running "Write the nginx file"
 [ -f "$AVAIL/$D" ] && cp "$AVAIL/$D" "$BK/$D.$STAMP" && echo ">>> Old file kept: $BK/$D.$STAMP"
 [ -e "$AVAIL/$D" ] || [ ! -e "$ENABLED/$D" ] || { cp -P "$ENABLED/$D" "$BK/$D.$STAMP"; }
@@ -440,18 +612,21 @@ done
 echo ${q(b64(conf))} | base64 -d > "$AVAIL/$D"
 ln -sf "$AVAIL/$D" "$ENABLED/$D"
 # bigger server_names_hash so long domains don't fail "nginx -t"
-if ! grep -rEqs '^[[:space:]]*server_names_hash_bucket_size' "$R/etc/nginx/"; then
-  mkdir -p "$R/etc/nginx/conf.d"
-  echo ${q(b64(TUNING))} | base64 -d > "$R/etc/nginx/conf.d/serversnap-tuning.conf"
+loaded_has "$HASH_RE" || raise_hash
+# safety net: if nginx ever fails to start (e.g. during an automatic Ubuntu update),
+# systemd tries again 5 seconds later instead of leaving every site down
+NGX_DROPIN="$R/etc/systemd/system/nginx.service.d/serversnap-restart.conf"
+if [ ! -f "$NGX_DROPIN" ] && command -v systemctl >/dev/null 2>&1; then
+  mkdir -p "$(dirname "$NGX_DROPIN")"
+  printf '[Unit]\\nStartLimitIntervalSec=0\\n\\n[Service]\\nRestart=on-failure\\nRestartSec=5s\\n' > "$NGX_DROPIN"
+  [ -z "$R" ] && systemctl daemon-reload
 fi
-${site.kind === 'trading' ? `# $fwd_proto: exactly one definition for all sites
-if ! grep -rqs 'map $http_x_forwarded_proto $fwd_proto' "$R/etc/nginx/"; then
-  mkdir -p "$R/etc/nginx/conf.d"
-  echo ${q(b64(FWD_PROTO))} | base64 -d > "$R/etc/nginx/conf.d/fwd_proto.conf"
-fi` : ''}
+${site.kind === 'trading' ? `# $fwd_proto: exactly one definition for all sites, in a file nginx really loads
+add_fwd_proto || true` : ''}
 if [ -n "$WS" ]; then
   wsfiles=$(grep -Rls "server_name $WS;" "$ENABLED"/ 2>/dev/null || true)
-  if [ -n "$wsfiles" ] && printf '%s\\n' "$wsfiles" | xargs grep -qs '/wsr/'; then
+  if [ -n "$wsfiles" ] && printf '%s\\n' "$wsfiles" | xargs grep -qs '/wsr/' \\
+     && printf '%s\\n' "$wsfiles" | xargs grep -qs 'tv_widgetdata'; then
     echo ">>> $WS (live prices) is already set up"
   else
     NEW_WS=1
@@ -470,7 +645,7 @@ if [ "$STAGED" = 1 ]; then
   SWAPPED=1
 fi
 
-if ! nginx -t 2>&1; then restore; fail "nginx did not accept the new file, so the old setup was put back."; fi
+if ! nginx_ok; then restore; fail "nginx did not accept the new file, so the old setup was put back. $(nginx_why)"; fi
 reload_nginx || { restore; fail "nginx could not reload."; }
 step nginx ok "$D is served by nginx"
 
@@ -595,9 +770,9 @@ function markerParser(onMarker, onLine) {
 
 module.exports = {
   CONFIG_FILE, STATE_DIR, DEFAULT_EXCLUDE, preamble,
-  detect, normalize, validate, save, load, readCompose, websiteFolders, defaultDomain, baseDomain, projectNameFrom,
+  detect, normalize, validate, save, load, tradingSigns, tradingMismatches, fixTradingKinds, readCompose, websiteFolders, defaultDomain, baseDomain, projectNameFrom,
   isDomain, isPort, isRemoteDir, isRootDir, isProjectName,
   inspectScript, parseInspect, serverProjects, portConflicts, upScript,
   prebuiltServices, clearBuildScript, servedBuildScript,
-  siteInfoScript, parseKv, nginxFile, siteScript, rollbackScript, sitesListScript, parseSites, markerParser, namesFor,
+  siteInfoScript, parseKv, nginxStatusScript, nginxRestartScript, nginxFile, siteScript, rollbackScript, sitesListScript, parseSites, markerParser, namesFor,
 };

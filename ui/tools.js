@@ -35,9 +35,62 @@ function serverToolsCard(s) {
     fill(wdText, h('span', { class: `pill ${st.on ? 'ok' : ''}`, style: 'margin-left:0' }, st.on ? 'On' : 'Off'),
       st.on ? h('span', {}, fixes.length ? `  last repair ${ago(fixes[0].at.replace(' ', 'T'))}` : '  nothing needed fixing yet') : null);
   })();
+  const ngText = h('div', { class: 'muted small' }, 'Checking…');
+  (async () => {
+    const st = await api.call('nginx:status', s.id).catch(() => null);
+    if (!st) { ngText.textContent = 'Status unknown (server not reachable).'; return; }
+    fill(ngText, nginxPill(st), st.test === 'fail' ? h('span', { class: 'pill bad' }, 'config error') : null);
+  })();
   return h('div', { class: 'tiles' },
     tile('⚙', 'Set up server', 'Docker, nginx, HTTPS, firewall, swap… on a fresh VPS in one click.', null, () => setupModal(s)),
-    tile('♻', 'Auto-repair', 'Restarts crashed containers and sites by itself, even when this PC is off.', wdText, () => watchdogModal(s)));
+    tile('♻', 'Auto-repair', 'Restarts crashed containers and sites by itself, even when this PC is off.', wdText, () => watchdogModal(s)),
+    tile('🌐', 'nginx', 'The web server in front of every site. See its status or restart it.', ngText, () => nginxModal(s)));
+}
+
+// ---------- nginx: status and a safe restart ----------
+function nginxPill(st) {
+  if (st.installed === '0') return h('span', { class: 'pill', style: 'margin-left:0' }, 'not installed');
+  const on = st.active === 'active';
+  return h('span', { class: `pill ${on ? 'ok' : 'bad'}`, style: 'margin-left:0' }, on ? 'running' : st.active || 'stopped');
+}
+
+async function nginxModal(s) {
+  loading(`nginx on ${s.name}`, 'Reading its status…');
+  const st = await safe(() => api.call('nginx:status', s.id));
+  if (!st) return closeModal();
+  if (st.installed === '0') {
+    openModal(h('h1', {}, `nginx on ${s.name}`), h('div', { class: 'note' }, 'nginx is not installed on this server. Use "Set up server" to install it.'),
+      h('div', { class: 'modal-foot' }, h('button', { class: 'btn', onclick: closeModal }, 'Close')));
+    return;
+  }
+  // systemd: "Fri 2026-11-13 06:08:27 UTC"
+  const since = st.since && st.active === 'active' ? new Date(st.since.replace(/^\w+ /, '').replace(/ UTC$/, 'Z').replace(' ', 'T')) : null;
+  const result = h('div', {});
+  const restart = h('button', { class: 'btn primary', disabled: st.test === 'fail' }, 'Restart nginx');
+  restart.addEventListener('click', async () => {
+    restart.disabled = true;
+    fill(result, h('div', { class: 'bar indeterminate' }, h('i')));
+    const r = await safe(() => api.call('nginx:restart', s.id));
+    if (!r) { fill(result, h('div', { class: 'note bad' }, 'The server did not answer.')); restart.disabled = false; return; }
+    if (r.ok === '1') { fill(result, h('div', { class: 'note' }, '✅ nginx restarted and is running.')); toast('nginx restarted'); return; }
+    fill(result, h('div', { class: 'note bad' }, r.refused === '1'
+      ? `Not restarted: an nginx file has an error, and a restart would stop every site. ${r.why || ''}`
+      : `nginx did not come back up (${r.active || 'stopped'}). ${r.why || ''}`));
+    restart.disabled = false;
+  });
+  openModal(h('h1', {}, `nginx on ${s.name}`),
+    h('div', { class: 'table-wrap' }, h('table', {},
+      h('tr', {}, h('th', {}, 'Status'), h('td', {}, nginxPill(st), since && !isNaN(since) ? h('span', { class: 'muted small' }, `  since ${fmtDate(since.toISOString())}`) : null)),
+      h('tr', {}, h('th', {}, 'Config files'), h('td', {}, st.test === 'ok' ? h('span', { class: 'pill ok', style: 'margin-left:0' }, 'no errors')
+        : h('span', {}, h('span', { class: 'pill bad', style: 'margin-left:0' }, 'error'), ` ${st.why || ''}`))),
+      h('tr', {}, h('th', {}, 'Comes back by itself'), h('td', {}, st.autorestart && st.autorestart !== 'no' ? 'yes, if it ever stops'
+        : h('span', { class: 'muted' }, 'no (a ServerSnap deploy turns this on)'))),
+      st.version ? h('tr', {}, h('th', {}, 'Version'), h('td', { class: 'mono' }, st.version)) : null)),
+    h('p', { class: 'muted small' }, st.test === 'fail'
+      ? 'Restart is off until the error above is fixed: restarting with a broken file would take every site down.'
+      : 'Restarting takes about a second. Visitors on live price pages reconnect by themselves.'),
+    result,
+    h('div', { class: 'modal-foot' }, h('button', { class: 'btn', onclick: closeModal }, 'Close'), restart));
 }
 
 // ---------- set up a fresh server ----------

@@ -745,6 +745,10 @@ function deployCard(s, d) {
         const r = await safe(() => api.call('deploy:lockLocal', d.folder));
         if (r) { toast(r.changes.length ? `Closed in ${name}\\docker-compose.yml (old file kept as docker-compose.yml.before-serversnap)` : 'Nothing to change'); render(); }
       } }, 'Close it in this folder')))),
+    (d.tradingMismatch || []).map((m) => h('div', { class: m.canFix ? 'note' : 'note bad' },
+      `${m.folder} (${m.domain || 'no domain yet'}): its code uses ${m.found.join(', ')}, but its nginx type is "${KIND_LABEL[m.kind] || m.kind}". ` +
+      'Those parts answer 404 and live prices do not connect. ' +
+      (m.canFix ? 'ServerSnap switches it to "Trading" by itself on the next deploy (make sure ws.<your domain> points to this server).' : 'No API port is set: open Edit, set it and choose "Trading".'))),
     sites.length ? h('table', { style: 'margin-top:10px' },
       h('tr', {}, h('th', {}, 'Website'), h('th', {}, 'Domain'), h('th', {}, 'nginx'), h('th', {}, 'HTTPS'), h('th', {})),
       sites.map((x) => h('tr', {},
