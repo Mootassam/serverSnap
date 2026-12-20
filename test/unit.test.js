@@ -208,18 +208,17 @@ test('updater: checks the update file, swaps the app after it closed, refuses wr
 
   // the swap waits for the app (here a process that lives ~2 s), then puts the new one in place
   const app = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)']);
-  const cmd = pathx.join(base, 'swap.cmd');
+  const cmd = pathx.join(base, 'swap.js');
   fsx.writeFileSync(cmd, up.swapScript({ installDir: inst, pid: app.pid, start: false }));
   const t0 = Date.now();
-  // a PATH where Git's "find" comes first, like on a developer PC
-  execFileSync(pathx.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/c', cmd], { env: { ...process.env, PATH: `${pathx.join('C:', 'Program Files', 'Git', 'usr', 'bin')};${process.env.PATH}` } });
+  execFileSync(process.execPath, [cmd]);
   assert.ok(Date.now() - t0 >= 1000, 'waited for the app to close');
   assert.equal(ver(appDir), '1.6.10');
   assert.equal(ver(pathx.join(inst, 'app-previous')), '1.6.9', 'the old version is kept');
   assert.ok(!fsx.existsSync(pathx.join(inst, 'app.update')));
 
   // nothing prepared: the swap changes nothing
-  execFileSync(pathx.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/c', cmd]);
+  execFileSync(process.execPath, [cmd]);
   assert.equal(ver(appDir), '1.6.10');
 
   // Windows "Installed apps" version follows

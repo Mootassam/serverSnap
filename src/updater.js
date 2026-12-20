@@ -63,40 +63,40 @@ async function prepare(zipFile, { appDir, unpack }) {
 }
 
 // The .cmd that swaps the folders once this app (pid) has closed. start=false: do not reopen (tests).
+// The swap runs as a small Node script in ServerSnap's own electron.exe (ELECTRON_RUN_AS_NODE).
+// electron.exe is a window program, so nothing opens a terminal: the old .cmd version made every
+// tasklist/find/ping open its own console window (Windows Terminal showed them) and could hang there.
 function swapScript({ installDir, pid, start = true }) {
-  const I = installDir.replace(/"/g, '');
-  const open = start ? `start "" "${I}\\electron\\electron.exe" "${I}\\app"` : 'rem (no reopen)';
-  // no ( ) blocks: %n% inside a block would be read only once
-  return `@echo off
-setlocal
-rem full paths: another "find" (Git) may come first in PATH
-set "S=%SystemRoot%\\System32"
-set /a n=0
-:wait
-"%S%\\tasklist.exe" /FI "PID eq ${Number(pid)}" 2>nul | "%S%\\find.exe" " ${Number(pid)} " >nul
-if errorlevel 1 goto closed
-set /a n+=1
-if %n% GEQ 60 goto open
-"%S%\\ping.exe" -n 2 127.0.0.1 >nul
-goto wait
-:closed
-if not exist "${I}\\app.update\\package.json" goto open
-if exist "${I}\\app-previous" rmdir /s /q "${I}\\app-previous"
-rem Windows may still hold a file of the closed app for a moment: try a few times
-set /a m=0
-:swap
-move "${I}\\app" "${I}\\app-previous" >nul 2>nul
-if not errorlevel 1 goto moved
-set /a m+=1
-if %m% GEQ 10 goto open
-"%S%\\ping.exe" -n 2 127.0.0.1 >nul
-goto swap
-:moved
-move "${I}\\app.update" "${I}\\app" >nul 2>nul
-if errorlevel 1 move "${I}\\app-previous" "${I}\\app" >nul 2>nul
-:open
-${open}
-endlocal
+  return `'use strict';
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const I = ${JSON.stringify(installDir)};
+const PID = ${Number(pid)};
+const START = ${start ? 'true' : 'false'};
+const p = (n) => path.join(I, n);
+const alive = () => { try { process.kill(PID, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  let closed = false;
+  for (let n = 0; n < 60; n++) { if (!alive()) { closed = true; break; } await sleep(1000); }
+  if (closed && fs.existsSync(p('app.update/package.json'))) {
+    try { fs.rmSync(p('app-previous'), { recursive: true, force: true }); } catch (_) {}
+    // Windows may still hold a file of the closed app for a moment: try a few times
+    let moved = false;
+    for (let m = 0; m < 10 && !moved; m++) {
+      try { fs.renameSync(p('app'), p('app-previous')); moved = true; } catch (_) { await sleep(1000); }
+    }
+    if (moved) {
+      try { fs.renameSync(p('app.update'), p('app')); }
+      catch (_) { try { fs.renameSync(p('app-previous'), p('app')); } catch (_) {} }
+    }
+  }
+  if (START) {
+    const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
+    spawn(p('electron/electron.exe'), [p('app')], { detached: true, stdio: 'ignore', env }).unref();
+  }
+})();
 `;
 }
 
@@ -136,9 +136,9 @@ function registerIpc(handle, { app, dialog, getWin, appDir, isBusy = () => false
     if (isBusy()) throw new Error('A job is still running. Wait for it to finish, then update.');
     const r = await prepare(file, { appDir, unpack });
     const L = layout(appDir);
-    const cmd = path.join(os.tmpdir(), `serversnap-update-${process.pid}-${Date.now()}.cmd`);
-    fs.writeFileSync(cmd, swapScript({ installDir: L.installDir, pid: process.pid }));
-    spawn(sys('cmd.exe'), ['/d', '/c', cmd], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    const js = path.join(os.tmpdir(), `serversnap-update-${process.pid}-${Date.now()}.js`);
+    fs.writeFileSync(js, swapScript({ installDir: L.installDir, pid: process.pid }));
+    spawn(process.execPath, [js], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).unref();
     setTimeout(() => app.quit(), 1200);
     return r;
   });
