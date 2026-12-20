@@ -25,6 +25,25 @@ class ConnectionLost extends Error {
   constructor(msg) { super(msg || 'Connection to the server was lost.'); this.code = 'CONNECTION_LOST'; }
 }
 
+// Key type written at the start of an SSH public key blob, e.g. 'ssh-ed25519'.
+function keyType(keyBuf) {
+  try {
+    const n = keyBuf.readUInt32BE(0);
+    return n > 0 && n < 64 ? keyBuf.slice(4, 4 + n).toString('latin1') : null;
+  } catch { return null; }
+}
+
+// Host-key algorithms that make the server present a key of the given type.
+function algosFor(type) {
+  if (type === 'ssh-rsa') return ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa'];
+  return type ? [type] : [];
+}
+const ALL_HOST_KEY_ALGOS = ['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521',
+  'rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa'];
+
+// host:port -> host-key algorithms that gave the remembered key (so later connections skip the retry).
+const pinnedAlgos = new Map();
+
 function fingerprint(keyBuf) {
   return 'SHA256:' + crypto.createHash('sha256').update(keyBuf).digest('base64').replace(/=+$/, '');
 }
@@ -62,16 +81,49 @@ class Remote {
     this._closed = true;
   }
 
-  connect() {
+  // A server usually has several keys (RSA, ECDSA, ED25519) and may show a different one after an
+  // update. When the key shown is not the remembered one, ask again for the other key types: if the
+  // server proves it holds the remembered key, it is the same server. An impostor cannot do that.
+  async connect() {
     const s = this.server;
+    const pinKey = `${s.host}:${Number(s.port) || 22}`;
+    let algos = pinnedAlgos.get(pinKey) || null;
+    const seen = new Set();
+    let firstErr = null;
+    for (let i = 0; i < 4; i++) {
+      try {
+        await this._connectOnce(algos);
+        if (algos) pinnedAlgos.set(pinKey, algos);
+        return;
+      } catch (err) {
+        if (err.code !== 'HOSTKEY_CHANGED' || !err.type) {
+          // once the key was accepted, this error is the real problem (wrong password...);
+          // if no key type was left to try, the server never proved it is the same one
+          throw firstErr && !this._keyAccepted ? firstErr : err;
+        }
+        if (!firstErr) firstErr = err;
+        if (algos && pinnedAlgos.get(pinKey) === algos) pinnedAlgos.delete(pinKey);
+        seen.add(err.type);
+        const exclude = new Set([...seen].flatMap(algosFor));
+        algos = ALL_HOST_KEY_ALGOS.filter((a) => !exclude.has(a));
+        if (!algos.length) throw firstErr;
+      }
+    }
+    throw firstErr;
+  }
+
+  _connectOnce(algos) {
+    const s = this.server;
+    this._keyAccepted = false;
     return new Promise((resolve, reject) => {
       const client = new Client();
       let mismatch = null;
       let settled = false;
+      let rejected = false;
       const done = (err) => {
         if (settled) return;
         settled = true;
-        if (err) { client.end(); reject(mismatch || err); } else resolve();
+        if (err) { rejected = true; client.end(); reject(mismatch || err); } else resolve();
       };
       client.on('ready', () => {
         this.client = client;
@@ -80,12 +132,14 @@ class Remote {
       });
       client.on('error', (err) => {
         if (!settled) return done(friendlyConnectError(err, s));
+        if (rejected) return; // this attempt was refused; a newer one may be live
         this._failAll(new ConnectionLost(`Connection to the server was lost: ${err.message}`));
       });
       client.on('close', () => {
+        done(new ConnectionLost('The server closed the connection.'));
+        if (rejected) return; // this attempt was refused; a newer one may be live
         this._closed = true;
         this._failAll(new ConnectionLost());
-        done(new ConnectionLost('The server closed the connection.'));
       });
       const cfg = {
         host: s.host,
@@ -101,11 +155,14 @@ class Remote {
           this.hostKey = fp;
           if (s.knownHostKey && s.knownHostKey !== fp) {
             mismatch = new HostKeyError(s.knownHostKey, fp);
+            mismatch.type = keyType(key);
             return false;
           }
+          this._keyAccepted = true;
           return true;
         },
       };
+      if (algos) cfg.algorithms = { serverHostKey: algos };
       if (s.privateKey) {
         cfg.privateKey = s.privateKey;
         if (s.passphrase) cfg.passphrase = s.passphrase;
