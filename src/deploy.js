@@ -546,8 +546,18 @@ raise_hash() {
     cp "$NGX/nginx.conf" "$BK/nginx.conf.$STAMP"
     sed -i -E 's/^([[:space:]]*server_names_hash_bucket_size[[:space:]]+)[0-9]+/\\1128/' "$NGX/nginx.conf"
   else
-    mkdir -p "$(dirname "$TUNE_FILE")"
-    echo ${q(b64(TUNING))} | base64 -d > "$TUNE_FILE"
+    # set it in nginx.conf itself: certbot 0.40 (Ubuntu 20.04) only looks there and otherwise adds
+    # its own copy while it checks the domain, so a second copy elsewhere makes nginx fail and no
+    # certificate is made ("nginx restart failed")
+    cp "$NGX/nginx.conf" "$BK/nginx.conf.$STAMP"
+    if grep -Eqs '^[[:space:]]*#[[:space:]]*server_names_hash_bucket_size[[:space:]]+[0-9]+[[:space:]]*;' "$NGX/nginx.conf"; then
+      sed -i -E '0,/^([[:space:]]*)#[[:space:]]*server_names_hash_bucket_size[[:space:]]+[0-9]+[[:space:]]*;/s//\\1server_names_hash_bucket_size 128;/' "$NGX/nginx.conf"
+    elif grep -Eqs '^[[:space:]]*http[[:space:]]*\\{' "$NGX/nginx.conf"; then
+      sed -i -E '0,/^[[:space:]]*http[[:space:]]*\\{.*$/s//&\\n\\tserver_names_hash_bucket_size 128;/' "$NGX/nginx.conf"
+    else
+      mkdir -p "$(dirname "$TUNE_FILE")"
+      echo ${q(b64(TUNING))} | base64 -d > "$TUNE_FILE"
+    fi
   fi
 }
 DNS_RETRIED=0
@@ -613,7 +623,14 @@ done
 # --- the nginx file ---
 echo ${q(b64(conf))} | base64 -d > "$AVAIL/$D"
 ln -sf "$AVAIL/$D" "$ENABLED/$D"
-# bigger server_names_hash so long domains don't fail "nginx -t"
+# bigger server_names_hash so long domains don't fail "nginx -t".
+# Older ServerSnap put it in its own file, which breaks certbot 0.40 (see raise_hash): move it into nginx.conf
+for f in "$NGX/conf.d/serversnap-tuning.conf" "$ENABLED/00-serversnap-tuning"; do
+  if grep -qs 'Made by ServerSnap' "$f"; then
+    mkdir -p "$BK"; mv "$f" "$BK/$(basename "$f").$STAMP.off"
+    echo ">>> Moved server_names_hash_bucket_size into nginx.conf (certbot needs it there)"
+  fi
+done
 loaded_has "$HASH_RE" || raise_hash
 # safety net: if nginx ever fails to start (e.g. during an automatic Ubuntu update),
 # systemd tries again 5 seconds later instead of leaving every site down

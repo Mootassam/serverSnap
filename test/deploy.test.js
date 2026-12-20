@@ -311,8 +311,9 @@ test('site script: fresh trading website with www, live prices and HTTPS', { ski
   assert.ok(exists(root, 'etc/nginx/sites-enabled/milan.com'));
   assert.ok(exists(root, 'etc/nginx/sites-available/ws.milan.com'));
   assert.ok(exists(root, 'etc/nginx/conf.d/fwd_proto.conf'));
-  assert.ok(exists(root, 'etc/nginx/conf.d/serversnap-tuning.conf'), 'tuning file written');
-  assert.match(read(root, 'etc/nginx/conf.d/serversnap-tuning.conf'), /server_names_hash_bucket_size 128;/);
+  // in nginx.conf itself (the commented default line is switched on), never a second file: certbot 0.40 adds its own copy otherwise
+  assert.match(read(root, 'etc/nginx/nginx.conf'), /^  server_names_hash_bucket_size 128;$/m);
+  assert.ok(!exists(root, 'etc/nginx/conf.d/serversnap-tuning.conf'), 'no separate tuning file');
   assert.equal(read(root, `${webRoot}/index.html`), 'v1');
   assert.ok(!exists(root, `${webRoot}.new`));
   const calls = read(root, 'calls.log');
@@ -357,9 +358,22 @@ test('self-repair: hand-made server without conf.d and an unloaded $fwd_proto le
   const r = await runOn(root, deploy.siteScript(CFG, SITE, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S1' }));
   assert.equal(r.fail, '', r.stdout + r.stderr);
   assert.match(read(root, 'etc/nginx/sites-enabled/00-serversnap-fwd_proto'), /map \$http_x_forwarded_proto \$fwd_proto/);
-  assert.match(read(root, 'etc/nginx/sites-enabled/00-serversnap-tuning'), /server_names_hash_bucket_size 128;/);
+  assert.match(read(root, 'etc/nginx/nginx.conf'), /http \{\n\tserver_names_hash_bucket_size 128;/, 'added inside http { }');
+  assert.ok(!exists(root, 'etc/nginx/sites-enabled/00-serversnap-tuning'));
   assert.ok(!exists(root, 'etc/nginx/conf.d/fwd_proto.conf'), 'not written where nginx would not read it');
   assert.equal(read(root, `${webRoot}/index.html`), 'v1');
+});
+
+test('old ServerSnap tuning file is moved into nginx.conf so certbot 0.40 does not add a duplicate', { skip: !SH }, async () => {
+  const root = scratch();
+  fs.writeFileSync(path.join(root, 'etc/nginx/conf.d/serversnap-tuning.conf'), '# Made by ServerSnap: bigger slots so long domain names fit.\nserver_names_hash_bucket_size 128;\n');
+  const webRoot = 'var/www/milan.com/html';
+  stage(root, webRoot, 'v1');
+  const r = await runOn(root, deploy.siteScript(CFG, SITE, { root: `/${webRoot}`, staged: true, ws: '', wwwOk: true, stamp: 'S1' }));
+  assert.equal(r.fail, '', r.stdout + r.stderr);
+  assert.ok(!exists(root, 'etc/nginx/conf.d/serversnap-tuning.conf'), 'old file gone');
+  assert.equal((read(root, 'etc/nginx/nginx.conf').match(/^\s*server_names_hash_bucket_size/mg) || []).length, 1, 'exactly one, in nginx.conf');
+  assert.match(r.stdout, /Moved server_names_hash_bucket_size into nginx.conf/);
 });
 
 test('self-repair: a server already broken by a missing $fwd_proto is fixed before deploying', { skip: !SH }, async () => {
